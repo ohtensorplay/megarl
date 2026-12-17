@@ -32,12 +32,14 @@ class FakeEngine:
         self.submitted.append(request_id)
         return request_id
 
-    def update_weights(self, path, *, expected_digest=None):
-        self.updated = (path, expected_digest)
+    def update_weights(self, path, *, expected_digest=None, compute_digest=True):
+        self.updated = (path, expected_digest, compute_digest)
         return {"ok": True, "digest": expected_digest or "digest"}
 
-    def update_weights_from_tensors(self, tensors, *, expected_digest=None, partial=False):
-        self.tensor_update = (tensors, expected_digest, partial)
+    def update_weights_from_tensors(
+        self, tensors, *, expected_digest=None, partial=False, compute_digest=True
+    ):
+        self.tensor_update = (tensors, expected_digest, partial, compute_digest)
         return {"ok": True}
 
     def apply_weight_deltas(self, deltas, *, expected_digest=None, compute_digest=True):
@@ -119,11 +121,17 @@ def test_vmm_weight_and_lifecycle_methods_delegate_to_engine():
     engine = FakeEngine()
     obj = adapter(engine, iter([0]))
     obj.reload_weights("/models/policy", expected_digest="abc")
-    assert engine.updated == ("/models/policy", "abc")
-    obj.update_weights_from_tensors(
-        {"w": 1}, expected_digest="def", partial=True
+    assert engine.updated == ("/models/policy", "abc", True)
+    obj.reload_weights(
+        "/models/policy",
+        expected_digest="abc",
+        compute_digest=False,
     )
-    assert engine.tensor_update == ({"w": 1}, "def", True)
+    assert engine.updated == ("/models/policy", "abc", False)
+    obj.update_weights_from_tensors(
+        {"w": 1}, expected_digest="def", partial=True, compute_digest=False
+    )
+    assert engine.tensor_update == ({"w": 1}, "def", True, False)
     obj.apply_weight_deltas(
         {"w": [(0, b"\x01")]},
         expected_digest="ghi",

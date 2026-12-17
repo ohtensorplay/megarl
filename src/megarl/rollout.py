@@ -179,7 +179,13 @@ class EmbeddedRollout:
         if pending:
             raise RolloutError(f"rollout did not finish: {sorted(pending)}")
 
-    def reload_weights(self, path: str, expected_digest: str | None = None) -> None:
+    def reload_weights(
+        self,
+        path: str,
+        expected_digest: str | None = None,
+        *,
+        compute_digest: bool = True,
+    ) -> None:
         """Reload a full safetensors checkpoint in place.
 
         megaLM returns a live parameter digest and verifies it against
@@ -187,7 +193,11 @@ class EmbeddedRollout:
         captured graphs and invalidating/unmapping the VMM KV cache.
         """
         engine = self._ensure_engine()
-        engine.update_weights(path, expected_digest=expected_digest)
+        engine.update_weights(
+            path,
+            expected_digest=expected_digest,
+            compute_digest=compute_digest,
+        )
 
     def update_weights_from_tensors(
         self,
@@ -195,6 +205,7 @@ class EmbeddedRollout:
         *,
         expected_digest: str | None = None,
         partial: bool = False,
+        compute_digest: bool = True,
     ) -> dict:
         """Apply an in-memory checkpoint tensor mapping to the live engine."""
         engine = self._ensure_engine()
@@ -202,6 +213,7 @@ class EmbeddedRollout:
             tensors,
             expected_digest=expected_digest,
             partial=partial,
+            compute_digest=compute_digest,
         )
 
     def apply_weight_deltas(
