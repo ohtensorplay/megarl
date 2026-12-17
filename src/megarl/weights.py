@@ -35,6 +35,37 @@ class TensorState:
     data: bytes
 
 
+# Canonical digest domain shared with megaLM's live parameter identity.  The
+# trainer and rollout must hash the same (name, shape, dtype, bytes) framing
+# so a delta's advertised digest verifies against the resident parameters.
+_PARAMETER_DIGEST_DOMAIN = b"megalm-parameter-digest-v1"
+
+
+def _update_digest_str(hasher, value: str) -> None:
+    encoded = value.encode("utf-8")
+    hasher.update(struct.pack("<Q", len(encoded)))
+    hasher.update(encoded)
+
+
+def parameter_digest_for_tensors(tensors: dict[str, TensorState]) -> str:
+    """Hash named tensor states in the same canonical form as megaLM."""
+
+    hasher = hashlib.sha256()
+    hasher.update(_PARAMETER_DIGEST_DOMAIN)
+    for name in sorted(tensors):
+        state = tensors[name]
+        _update_digest_str(hasher, str(name))
+        shape = tuple(int(dim) for dim in state.shape)
+        hasher.update(struct.pack("<Q", len(shape)))
+        for dim in shape:
+            hasher.update(struct.pack("<q", dim))
+        _update_digest_str(hasher, str(state.dtype))
+        data = state.data
+        hasher.update(struct.pack("<Q", len(data)))
+        hasher.update(data)
+    return hasher.hexdigest()
+
+
 @dataclasses.dataclass(frozen=True, slots=True)
 class WeightSnapshot:
     tensors: dict[str, TensorState]
@@ -45,10 +76,11 @@ class WeightSnapshot:
     def from_tensors(
         cls, tensors: dict[str, TensorState], version: int = 0
     ) -> WeightSnapshot:
-        digest = hashlib.sha256(
-            b"".join(tensors[name].data for name in sorted(tensors))
-        ).hexdigest()
-        return cls(tensors=tensors, digest=digest, version=version)
+        return cls(
+            tensors=tensors,
+            digest=parameter_digest_for_tensors(tensors),
+            version=version,
+        )
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -361,6 +393,30 @@ def _deserialize_delta(raw: dict) -> WeightDelta:
             for c in raw["changes"]
         ),
         raw["digest"],
+    )
+
+
+def apply_weight_delta_to_rollout(
+    rollout,
+    delta: WeightDelta,
+    *,
+    compute_digest: bool = True,
+):
+    """Apply a sparse :class:`WeightDelta` to a live rollout in place.
+
+    The delta is passed through as-is: megaLM's delta normalizer understands
+    both mappings and objects exposing ``changes``/``name``/``ranges``.  The
+    advertised digest is always forwarded so the engine verifies the resident
+    parameters unless the trainer opts into the trusted-digest fast path.
+    """
+
+    apply = getattr(rollout, "apply_weight_deltas", None)
+    if apply is None:
+        raise TypeError("rollout does not support in-place weight deltas")
+    return apply(
+        delta,
+        expected_digest=delta.digest,
+        compute_digest=compute_digest,
     )
 
 

@@ -9,7 +9,9 @@ from megarl.weights import (
     TensorState,
     WeightSnapshot,
     apply_delta,
+    apply_weight_delta_to_rollout,
     compute_delta,
+    parameter_digest_for_tensors,
 )
 
 
@@ -63,3 +65,37 @@ def test_contract_descriptors_and_filesystem_transport(tmp_path):
     received = transport.receive("v2")
     assert received == delta
     assert apply_delta(previous, received).digest == current.digest
+
+
+def test_snapshot_digest_matches_canonical_parameter_digest_vector():
+    tensors_ = {
+        "b": TensorState("b", (1,), "uint8", b"\x05"),
+        "a": TensorState("a", (2,), "bfloat16", bytes([1, 2, 3, 4])),
+    }
+    snapshot = WeightSnapshot.from_tensors(tensors_, version=7)
+    assert snapshot.digest == parameter_digest_for_tensors(tensors_)
+    # Shared canonical framing with megaLM's parameter_digest.
+    assert (
+        snapshot.digest
+        == "d32b83d3a6c32ab24257381d81489f61fb791b72265eeb717cd6f6b449ed2604"
+    )
+
+
+def test_apply_weight_delta_to_rollout_forwards_delta_and_digest():
+    previous = WeightSnapshot.from_tensors(tensors(), version=1)
+    current = WeightSnapshot.from_tensors(tensors(changed=True), version=2)
+    delta = compute_delta(previous, current)
+
+    class Rollout:
+        calls = []
+
+        def apply_weight_deltas(self, deltas, *, expected_digest=None, compute_digest=True):
+            self.calls.append((deltas, expected_digest, compute_digest))
+            return {"ok": True, "digest": expected_digest}
+
+    rollout = Rollout()
+    result = apply_weight_delta_to_rollout(rollout, delta)
+    assert result == {"ok": True, "digest": delta.digest}
+    assert rollout.calls[-1] == (delta, delta.digest, True)
+    apply_weight_delta_to_rollout(rollout, delta, compute_digest=False)
+    assert rollout.calls[-1] == (delta, delta.digest, False)
