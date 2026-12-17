@@ -1,0 +1,125 @@
+"""End-to-end sparse delta updates over the Rust gateway shared-memory path."""
+
+import uuid
+from multiprocessing.shared_memory import SharedMemory
+
+import pytest
+
+from megarl.gateway import RustGateway
+from megarl.weights import (
+    TensorState,
+    WeightSnapshot,
+    compute_delta,
+)
+
+
+def _snapshots():
+    base = WeightSnapshot.from_tensors(
+        {"w": TensorState("w", (64,), "bfloat16", bytes(64))}, version=1
+    )
+    current = WeightSnapshot.from_tensors(
+        {"w": TensorState("w", (64,), "bfloat16", bytes([0] * 10 + [9] + [0] * 53))},
+        version=2,
+    )
+    return base, current, compute_delta(base, current)
+
+
+class DeltaRollout:
+    def __init__(self) -> None:
+        self.reloads: list[tuple] = []
+        self.deltas: list[tuple] = []
+
+    def generate(self, request):
+        return []
+
+    def reload_weights(self, path, *, expected_digest=None, compute_digest=True):
+        self.reloads.append((path, expected_digest, compute_digest))
+
+    def apply_weight_deltas(
+        self, deltas, *, expected_digest=None, compute_digest=True
+    ):
+        self.deltas.append((deltas, expected_digest, compute_digest))
+        return {"ok": True, "digest": expected_digest}
+
+
+def test_gateway_forwards_checkpoint_path_and_digest_mode():
+    rollout = DeltaRollout()
+    gateway = RustGateway(rollout)
+    port = gateway.start()
+    try:
+        result = gateway.reload_weights("/tmp/policy.mega")
+        assert result["ok"] is True
+        assert rollout.reloads[-1] == ("/tmp/policy.mega", None, True)
+        gateway.reload_weights(
+            "/tmp/policy.mega", expected_digest="a" * 64
+        )
+        assert rollout.reloads[-1] == (
+            "/tmp/policy.mega",
+            "a" * 64,
+            True,
+        )
+        gateway.reload_weights(
+            "/tmp/policy.mega",
+            expected_digest="a" * 64,
+            compute_digest=False,
+        )
+        assert rollout.reloads[-1] == (
+            "/tmp/policy.mega",
+            "a" * 64,
+            False,
+        )
+        assert port > 0
+    finally:
+        gateway.close()
+
+
+def test_gateway_applies_shared_memory_weight_delta():
+    base, current, delta = _snapshots()
+    rollout = DeltaRollout()
+    gateway = RustGateway(rollout)
+    gateway.start()
+    try:
+        name = f"megarl_delta_test_{uuid.uuid4().hex[:12]}"
+        result = gateway.apply_weight_delta(delta, name=name)
+        assert result["ok"] is True
+        deltas, expected_digest, compute_digest = rollout.deltas[-1]
+        assert deltas == delta
+        assert expected_digest == delta.digest
+        assert compute_digest is True
+        with pytest.raises(FileNotFoundError):
+            SharedMemory(name=name, create=False)
+
+        result = gateway.apply_weight_delta(
+            delta, compute_digest=False
+        )
+        assert result["ok"] is True
+        assert rollout.deltas[-1][0] == delta
+        assert rollout.deltas[-1][2] is False
+        assert current.digest == delta.digest
+    finally:
+        gateway.close()
+
+
+def test_gateway_rejects_conflicting_weight_sources():
+    from urllib.error import HTTPError
+
+    from megarl.gateway import post_json
+
+    rollout = DeltaRollout()
+    gateway = RustGateway(rollout)
+    port = gateway.start()
+    try:
+        with pytest.raises(HTTPError) as excinfo:
+            post_json(
+                f"http://127.0.0.1:{port}/rollout/weights",
+                {"path": "/tmp/a", "shm_name": "both"},
+            )
+        assert excinfo.value.code == 400
+        with pytest.raises(HTTPError) as excinfo:
+            post_json(
+                f"http://127.0.0.1:{port}/rollout/weights",
+                {"shm_name": "delta", "transport": "fs"},
+            )
+        assert excinfo.value.code == 400
+    finally:
+        gateway.close()

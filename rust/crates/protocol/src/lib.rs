@@ -333,6 +333,15 @@ pub struct WeightUpdate {
     pub digest: String,
     pub tensors: Vec<TensorDescriptor>,
     pub abort_inflight: bool,
+    /// Checkpoint path for filesystem reloads.
+    #[serde(default)]
+    pub path: Option<String>,
+    /// POSIX shared-memory handle holding a serialized sparse delta frame.
+    #[serde(default)]
+    pub shm_name: Option<String>,
+    /// Trust a trainer-supplied digest instead of rescanning resident weights.
+    #[serde(default)]
+    pub trusted_digest: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -714,6 +723,37 @@ mod tests {
             r#"{"request_id":1,"epoch":1,"action":"pause","surprise":true}"#
         )
         .is_err());
+    }
+
+    #[test]
+    fn weight_update_round_trips_path_and_shm_source_fields() {
+        let update = WeightUpdate {
+            from_version: 1,
+            to_version: 2,
+            transport: "shm".to_string(),
+            digest: "a".repeat(64),
+            tensors: vec![TensorDescriptor {
+                name: "w".to_string(),
+                shape: vec![4],
+                dtype: "bfloat16".to_string(),
+                shard_rank: 0,
+                byte_offset: 0,
+                byte_length: 8,
+            }],
+            abort_inflight: false,
+            path: None,
+            shm_name: Some("megarl_delta_abc".to_string()),
+            trusted_digest: true,
+        };
+        let frame = encode(Kind::WeightUpdate, &update).unwrap();
+        let (kind, decoded) = decode_typed::<WeightUpdate>(&frame).unwrap();
+        assert_eq!(kind, Kind::WeightUpdate);
+        assert_eq!(decoded, update);
+        let json = serde_json::to_string(&update).unwrap();
+        assert!(validate_payload(Kind::WeightUpdate, &json).is_ok());
+        // Legacy frames without the optional source fields still validate.
+        let legacy = r#"{"from_version":0,"to_version":0,"transport":"fs","digest":"","tensors":[],"abort_inflight":false}"#;
+        assert!(validate_payload(Kind::WeightUpdate, legacy).is_ok());
     }
 
     #[test]

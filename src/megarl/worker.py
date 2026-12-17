@@ -88,7 +88,6 @@ class FrameHandler(socketserver.BaseRequestHandler):
                     )
                 elif kind == "WeightUpdate":
                     data = json.loads(payload_json)
-                    path = data.pop("path", None)
                     update = WeightUpdate(**data)
                     started = time.perf_counter()
                     # Only an explicitly fenced engine has a barrier to time.
@@ -99,14 +98,46 @@ class FrameHandler(socketserver.BaseRequestHandler):
                         lifecycle.wait_drained(timeout_ms=5_000)
                         barrier_ms = int((time.perf_counter() - fenced) * 1000)
                     error: str | None = None
-                    applying = time.perf_counter()
+                    apply_started: float | None = None
                     try:
-                        self.server.rollout.reload_weights(
-                            path, expected_digest=update.digest
-                        )
+                        if update.transport == "shm":
+                            if not update.shm_name:
+                                raise ValueError("missing shm_name for delta update")
+                            from .weights import (
+                                SharedMemoryTransport,
+                                apply_weight_delta_to_rollout,
+                            )
+
+                            delta = SharedMemoryTransport().receive(update.shm_name)
+                            if update.digest and delta.digest != update.digest:
+                                raise ValueError(
+                                    "received delta digest does not match expected digest"
+                                )
+                            apply_started = time.perf_counter()
+                            apply_weight_delta_to_rollout(
+                                self.server.rollout,
+                                delta,
+                                compute_digest=not update.trusted_digest,
+                            )
+                        else:
+                            if not update.path:
+                                raise ValueError("missing checkpoint path")
+                            apply_started = time.perf_counter()
+                            kwargs: dict[str, Any] = {
+                                "expected_digest": update.digest or None,
+                            }
+                            if update.trusted_digest:
+                                kwargs["compute_digest"] = False
+                            self.server.rollout.reload_weights(
+                                update.path, **kwargs
+                            )
                     except Exception as exc:  # reported in the ack, then raised
                         error = str(exc)
-                    apply_ms = int((time.perf_counter() - applying) * 1000)
+                    apply_ms = (
+                        int((time.perf_counter() - apply_started) * 1000)
+                        if apply_started is not None
+                        else 0
+                    )
                     total_ms = int((time.perf_counter() - started) * 1000)
                     transfer_ms = max(0, total_ms - apply_ms - barrier_ms)
                     self._send_frame(

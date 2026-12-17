@@ -141,6 +141,7 @@ class RustGateway:
         *,
         expected_digest: str | None = None,
         abort_inflight: bool = False,
+        compute_digest: bool = True,
     ) -> dict:
         """Trigger a rollout-side weight reload and return its phase timings."""
         if self.port is None:
@@ -151,9 +152,52 @@ class RustGateway:
                 "path": path,
                 "expected_digest": expected_digest,
                 "abort_inflight": abort_inflight,
+                "compute_digest": compute_digest,
             },
             token=self.token,
         )
+
+    def apply_weight_delta(
+        self,
+        delta,
+        *,
+        name: str | None = None,
+        compute_digest: bool = True,
+    ) -> dict:
+        """Publish a sparse :class:`WeightDelta` over shared memory and apply it."""
+        if self.port is None:
+            raise RuntimeError("gateway is not started")
+        import uuid
+        from multiprocessing.shared_memory import SharedMemory
+
+        from .weights import SharedMemoryTransport
+
+        shm_name = name or f"megarl_delta_{uuid.uuid4().hex}"
+        SharedMemoryTransport().send(delta, shm_name)
+        try:
+            return post_json(
+                f"http://127.0.0.1:{self.port}/rollout/weights",
+                {
+                    "transport": "shm",
+                    "shm_name": shm_name,
+                    "expected_digest": delta.digest,
+                    "compute_digest": compute_digest,
+                },
+                token=self.token,
+            )
+        finally:
+            # The worker unlinks after reading; clean up if the request failed
+            # before it could consume the shared-memory frame.
+            try:
+                shm = SharedMemory(name=shm_name, create=False)
+            except FileNotFoundError:
+                pass
+            else:
+                try:
+                    shm.close()
+                    shm.unlink()
+                except FileNotFoundError:
+                    pass
 
     def pause_rollout(
         self, *, offload: bool = True, drain_ms: int = 30_000, timeout_ms: int = 120_000

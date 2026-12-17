@@ -164,3 +164,51 @@ def test_agent_trajectory_rejects_misaligned_response_vectors():
     message = dataclasses.replace(MESSAGES[-1], policy_versions=[7])
     with pytest.raises(ValueError, match="agent trajectory invariant"):
         contracts.validate(message)
+
+
+def test_weight_update_carries_source_fields():
+    message = contracts.WeightUpdate(
+        from_version=1,
+        to_version=2,
+        transport="shm",
+        digest="b" * 64,
+        tensors=[
+            contracts.TensorDescriptor(
+                name="w",
+                shape=[4],
+                dtype="bfloat16",
+                shard_rank=0,
+                byte_offset=0,
+                byte_length=8,
+            )
+        ],
+        abort_inflight=False,
+        shm_name="megarl_delta_handle",
+        trusted_digest=True,
+    )
+    contracts.validate(message)
+    kind, decoded = contracts.decode(contracts.encode(message))
+    assert kind == "WeightUpdate"
+    assert decoded == message
+    assert decoded.path is None
+    assert decoded.shm_name == "megarl_delta_handle"
+    assert decoded.trusted_digest is True
+
+
+def test_weight_update_decode_defaults_legacy_source_fields():
+    from megarl import megarl_rs as native
+
+    legacy = {
+        "from_version": 0,
+        "to_version": 0,
+        "transport": "fs",
+        "digest": "",
+        "tensors": [],
+        "abort_inflight": False,
+    }
+    frame = native.encode("WeightUpdate", __import__("json").dumps(legacy))
+    kind, decoded = contracts.decode(frame)
+    assert kind == "WeightUpdate"
+    assert decoded.path is None
+    assert decoded.shm_name is None
+    assert decoded.trusted_digest is False

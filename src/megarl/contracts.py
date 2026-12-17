@@ -142,6 +142,9 @@ class WeightUpdate:
     digest: str
     tensors: list[TensorDescriptor]
     abort_inflight: bool
+    path: str | None = None
+    shm_name: str | None = None
+    trusted_digest: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -264,6 +267,9 @@ def decode(frame: bytes) -> tuple[str, Any]:
         data.setdefault("payload_handle", None)
         data["image_grid"] = tuple(data["image_grid"])
     elif kind == "WeightUpdate":
+        data.setdefault("path", None)
+        data.setdefault("shm_name", None)
+        data.setdefault("trusted_digest", False)
         data["tensors"] = [TensorDescriptor(**t) for t in data["tensors"]]
     elif kind == "AgentTrajectory":
         data.setdefault("reward", None)

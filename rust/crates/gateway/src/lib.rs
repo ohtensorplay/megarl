@@ -836,35 +836,53 @@ pub async fn update_weights(
         return (StatusCode::UNAUTHORIZED, Json(json!({"error": "unauthorized"}))).into_response();
     }
     let route_started = std::time::Instant::now();
-    let path = match payload.get("path").and_then(Value::as_str) {
-        Some(path) => path.to_string(),
-        None => return bad_request("missing path"),
+    let path = payload
+        .get("path")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty());
+    let shm_name = payload
+        .get("shm_name")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty());
+    let (path, shm_name, default_transport) = match (path, shm_name) {
+        (Some(path), None) => (Some(path.to_string()), None, "fs"),
+        (None, Some(shm)) => (None, Some(shm.to_string()), "shm"),
+        _ => return bad_request("provide exactly one of path or shm_name"),
+    };
+    let transport = payload
+        .get("transport")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .unwrap_or(default_transport)
+        .to_string();
+    if shm_name.is_some() && transport != "shm" {
+        return bad_request("shm_name requires transport=shm");
+    }
+    let trusted_digest = match payload.get("compute_digest").and_then(Value::as_bool) {
+        Some(compute) => !compute,
+        None => payload
+            .get("trusted_digest")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
     };
     let message = json!({
         "from_version": 0,
         "to_version": 0,
-        "transport": "fs",
+        "transport": transport,
         "digest": payload.get("expected_digest").and_then(Value::as_str).unwrap_or(""),
         "tensors": [],
         "abort_inflight": payload.get("abort_inflight").and_then(Value::as_bool).unwrap_or(false),
         "path": path,
+        "shm_name": shm_name,
+        "trusted_digest": trusted_digest,
     });
-    // The Python worker handles the cold path today; the weight-update
-    // coordinator will speak tensor/collective sources here.
+    if let Err(e) = validate_payload(Kind::WeightUpdate, &message.to_string()) {
+        return bad_request(format!("schema: {e}"));
+    }
     let frame = match encode(Kind::WeightUpdate, &message) {
         Ok(frame) => frame,
         Err(e) => return bad_request(format!("frame: {e}")),
     };
-    // `deny_unknown_fields` rejects the extra `path` key, so validate a
-    // projection before encoding.
-    let projection = json!({
-        "from_version": 0, "to_version": 0, "transport": "fs",
-        "digest": message["digest"], "tensors": [],
-        "abort_inflight": message["abort_inflight"],
-    });
-    if let Err(e) = validate_payload(Kind::WeightUpdate, &projection.to_string()) {
-        return bad_request(format!("schema: {e}"));
-    }
     let worker = state.worker_for(None);
     let route_ms = route_started.elapsed().as_millis() as u64;
     let started = std::time::Instant::now();
@@ -1437,10 +1455,15 @@ mod tests {
         (addr, handle)
     }
 
-    /// Worker that answers a weight update with a phase-timing ack.
-    async fn weight_ack_worker() -> (String, tokio::task::JoinHandle<()>) {
+    /// Worker that records a weight update and answers with a phase-timing ack.
+    async fn weight_ack_worker() -> (
+        String,
+        tokio::task::JoinHandle<()>,
+        tokio::sync::oneshot::Receiver<Value>,
+    ) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap().to_string();
+        let (sent_tx, sent_rx) = tokio::sync::oneshot::channel();
         let handle = tokio::spawn(async move {
             let (mut socket, _) = listener.accept().await.unwrap();
             let mut buf = [0u8; 4];
@@ -1448,7 +1471,9 @@ mod tests {
             let len = u32::from_be_bytes(buf) as usize;
             let mut frame = vec![0u8; len];
             socket.read_exact(&mut frame).await.unwrap();
-            assert_eq!(decode(&frame).unwrap().0, Kind::WeightUpdate);
+            let (kind, value) = decode(&frame).unwrap();
+            assert_eq!(kind, Kind::WeightUpdate);
+            let _ = sent_tx.send(value);
             tokio::time::sleep(Duration::from_millis(5)).await;
             let ack = WeightUpdateAck {
                 request_id: 7,
@@ -1465,12 +1490,12 @@ mod tests {
             socket.write_all(&reply).await.unwrap();
             socket.write_all(&0u32.to_be_bytes()).await.unwrap();
         });
-        (addr, handle)
+        (addr, handle, sent_rx)
     }
 
     #[tokio::test]
     async fn weight_update_records_phase_breakdown_from_worker_ack() {
-        let (addr, worker) = weight_ack_worker().await;
+        let (addr, worker, sent) = weight_ack_worker().await;
         let state = AppState::new(vec![addr]);
         let response = update_weights(
             State(state.clone()),
@@ -1479,6 +1504,11 @@ mod tests {
         )
         .await;
         assert_eq!(response.status(), StatusCode::OK);
+        let sent = sent.await.unwrap();
+        assert_eq!(sent["path"], "/tmp/weights.mega");
+        assert_eq!(sent["transport"], "fs");
+        assert_eq!(sent["shm_name"], Value::Null);
+        assert_eq!(sent["trusted_digest"], false);
         let body = body_json(response).await;
         assert_eq!(body["ok"], true);
         assert_eq!(body["phases"]["pause_ms"], 1);
@@ -1494,6 +1524,46 @@ mod tests {
         assert_eq!(snapshot["weight_reload_pause_ms"], 1);
         assert_eq!(snapshot["weight_reload_phase_samples"], 1);
         worker.abort();
+    }
+
+    #[tokio::test]
+    async fn weight_update_forwards_shared_memory_delta_and_trusted_digest() {
+        let (addr, worker, sent) = weight_ack_worker().await;
+        let state = AppState::new(vec![addr]);
+        let response = update_weights(
+            State(state.clone()),
+            HeaderMap::new(),
+            Json(json!({
+                "shm_name": "megarl_delta_test",
+                "expected_digest": "b".repeat(64),
+                "compute_digest": false,
+            })),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let sent = sent.await.unwrap();
+        assert_eq!(sent["transport"], "shm");
+        assert_eq!(sent["path"], Value::Null);
+        assert_eq!(sent["shm_name"], "megarl_delta_test");
+        assert_eq!(sent["digest"], "b".repeat(64));
+        assert_eq!(sent["trusted_digest"], true);
+        worker.abort();
+
+        let state = AppState::new(vec!["127.0.0.1:1".into()]);
+        let invalid = update_weights(
+            State(state.clone()),
+            HeaderMap::new(),
+            Json(json!({"path": "/tmp/a", "shm_name": "both"})),
+        )
+        .await;
+        assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+        let bad_transport = update_weights(
+            State(state),
+            HeaderMap::new(),
+            Json(json!({"shm_name": "delta", "transport": "fs"})),
+        )
+        .await;
+        assert_eq!(bad_transport.status(), StatusCode::BAD_REQUEST);
     }
 
     #[test]
