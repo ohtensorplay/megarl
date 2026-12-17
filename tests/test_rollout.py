@@ -32,6 +32,26 @@ class FakeEngine:
         self.submitted.append(request_id)
         return request_id
 
+    def update_weights(self, path, *, expected_digest=None):
+        self.updated = (path, expected_digest)
+        return {"ok": True, "digest": expected_digest or "digest"}
+
+    def update_weights_from_tensors(self, tensors, *, expected_digest=None, partial=False):
+        self.tensor_update = (tensors, expected_digest, partial)
+        return {"ok": True}
+
+    def apply_weight_deltas(self, deltas, *, expected_digest=None, compute_digest=True):
+        self.delta_update = (deltas, expected_digest, compute_digest)
+        return {"ok": True}
+
+    def sleep(self, level=1):
+        self.slept = level
+        return {"ok": True, "level": level}
+
+    def wake(self, *, verify_digest=True):
+        self.woke = verify_digest
+        return {"ok": True, "level": 0}
+
     def step(self):
         events = []
         for rid in self.submitted:
@@ -93,3 +113,40 @@ def test_refuses_misaligned_logprobs():
     obj = adapter(engine, iter([0, 0]))
     with pytest.raises(RolloutError, match="misaligned"):
         list(obj.generate(request()))
+
+
+def test_vmm_weight_and_lifecycle_methods_delegate_to_engine():
+    engine = FakeEngine()
+    obj = adapter(engine, iter([0]))
+    obj.reload_weights("/models/policy", expected_digest="abc")
+    assert engine.updated == ("/models/policy", "abc")
+    obj.update_weights_from_tensors(
+        {"w": 1}, expected_digest="def", partial=True
+    )
+    assert engine.tensor_update == ({"w": 1}, "def", True)
+    obj.apply_weight_deltas(
+        {"w": [(0, b"\x01")]},
+        expected_digest="ghi",
+        compute_digest=False,
+    )
+    assert engine.delta_update == (
+        {"w": [(0, b"\x01")]},
+        "ghi",
+        False,
+    )
+    assert obj.sleep(2)["level"] == 2
+    assert engine.slept == 2
+    assert obj.wake(verify_digest=False)["level"] == 0
+    assert engine.woke is False
+
+
+def test_lifecycle_offload_and_resume_use_vmm_sleep_wake():
+    engine = FakeEngine()
+    obj = adapter(engine, iter([0]))
+    lifecycle = obj.lifecycle(level=2)
+    assert lifecycle.apply("pause", epoch=1, offload=True, drain_ms=1000)["ok"]
+    assert engine.slept == 2
+    assert lifecycle.phase == "offloaded"
+    assert lifecycle.apply("resume", epoch=2, offload=True, drain_ms=1000)["ok"]
+    assert engine.woke is True
+    assert lifecycle.phase == "running"

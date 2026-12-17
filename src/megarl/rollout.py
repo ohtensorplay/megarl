@@ -42,6 +42,8 @@ class EmbeddedRolloutConfig:
     gpu_memory_utilization: float = 0.9
     enable_prefix_cache: bool = True
     enable_cuda_graph: bool = True
+    weight_vmm: bool = False
+    kv_vmm: bool = False
 
 
 class EmbeddedRollout:
@@ -78,6 +80,8 @@ class EmbeddedRollout:
             gpu_memory_utilization=self.config.gpu_memory_utilization,
             enable_prefix_cache=self.config.enable_prefix_cache,
             enable_cuda_graph=self.config.enable_cuda_graph,
+            weight_vmm=self.config.weight_vmm,
+            kv_vmm=self.config.kv_vmm,
             speculative_mode="off",  # speculative completion has no logprobs
         )
         self._megasampling_cls = MegaSamplingParams
@@ -178,9 +182,60 @@ class EmbeddedRollout:
     def reload_weights(self, path: str, expected_digest: str | None = None) -> None:
         """Reload a full safetensors checkpoint in place.
 
-        The delta weight fabric supersedes this for frequent policy updates.
-        megaLM currently returns the startup digest from `update_weights`, so
-        `expected_digest` cannot be verified here yet (see architecture §3.3).
+        megaLM returns a live parameter digest and verifies it against
+        ``expected_digest`` when supplied, preserving parameter addresses for
+        captured graphs and invalidating/unmapping the VMM KV cache.
         """
         engine = self._ensure_engine()
-        engine.update_weights(path)
+        engine.update_weights(path, expected_digest=expected_digest)
+
+    def update_weights_from_tensors(
+        self,
+        tensors,
+        *,
+        expected_digest: str | None = None,
+        partial: bool = False,
+    ) -> dict:
+        """Apply an in-memory checkpoint tensor mapping to the live engine."""
+        engine = self._ensure_engine()
+        return engine.update_weights_from_tensors(
+            tensors,
+            expected_digest=expected_digest,
+            partial=partial,
+        )
+
+    def apply_weight_deltas(
+        self,
+        deltas,
+        *,
+        expected_digest: str | None = None,
+        compute_digest: bool = True,
+    ) -> dict:
+        """Apply sparse byte-range parameter deltas in place."""
+        engine = self._ensure_engine()
+        return engine.apply_weight_deltas(
+            deltas,
+            expected_digest=expected_digest,
+            compute_digest=compute_digest,
+        )
+
+    def sleep(self, level: int = 1) -> dict:
+        """Release VMM-backed KV (level 1) or weights + KV (level 2) pages."""
+        if self._engine is None:
+            return {"ok": True, "already_asleep": True, "level": 0}
+        return self._engine.sleep(level)
+
+    def wake(self, *, verify_digest: bool = True) -> dict:
+        """Re-map VMM pages and restore weights after :meth:`sleep`."""
+        if self._engine is None:
+            return {"ok": True, "already_awake": True, "level": 0}
+        return self._engine.wake(verify_digest=verify_digest)
+
+    def lifecycle(self, *, level: int = 2):
+        """Build an EngineLifecycle whose offload/onload use VMM sleep/wake."""
+        from .lifecycle import EngineLifecycle
+
+        return EngineLifecycle(
+            offload=lambda: self.sleep(level),
+            onload=self.wake,
+        )
