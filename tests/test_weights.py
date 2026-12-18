@@ -3,18 +3,27 @@
 import pytest
 
 from megarl import contracts
+import hashlib
+import struct
+import uuid
+
 from megarl.weights import (
     DeltaWeightSync,
     DigestMismatch,
     FileSystemTransport,
+    SharedMemoryTransport,
     TensorState,
     WeightSnapshot,
     WeightSyncCoordinator,
     apply_delta,
     apply_weight_delta_to_rollout,
     compute_delta,
+    deserialize_tensor_states,
     parameter_digest_for_tensors,
+    serialize_tensor_states,
     snapshot_from_model,
+    snapshot_from_named_tensors,
+    tensor_states_to_tensors,
 )
 
 
@@ -122,6 +131,47 @@ class _DeltaRollout:
     def apply_weight_deltas(self, deltas, *, expected_digest=None, compute_digest=True):
         self.calls.append((deltas, expected_digest, compute_digest))
         return {"ok": True, "digest": expected_digest}
+
+
+def test_tensor_snapshot_frame_roundtrip_and_checksum():
+    state = {
+        "w": TensorState("w", (2,), "float32", struct.pack("<ff", 1.5, -2.0)),
+        "b": TensorState("b", (3,), "u8", bytes([1, 2, 3])),
+    }
+    frame = serialize_tensor_states(state)
+    assert frame[:4] == b"MGTS"
+    assert deserialize_tensor_states(frame) == state
+    converted = tensor_states_to_tensors(state)
+    assert converted["w"].tolist() == [1.5, -2.0]
+    assert converted["b"].tolist() == [1, 2, 3]
+    corrupted = bytearray(frame)
+    corrupted[-1] ^= 0xFF
+    with pytest.raises(DigestMismatch):
+        deserialize_tensor_states(bytes(corrupted))
+    body = frame[:-32] + b"\x00"
+    trailing = body + hashlib.sha256(body).digest()
+    with pytest.raises(ValueError, match="trailing"):
+        deserialize_tensor_states(trailing)
+
+
+def test_snapshot_from_named_tensors_accepts_tensorplay_mapping():
+    model = _TinyModel()
+    snapshot = snapshot_from_named_tensors({"weight": model.weight})
+    assert set(snapshot.tensors) == {"weight"}
+    assert snapshot.tensors["weight"].shape == (4,)
+    assert snapshot.tensors["weight"].dtype == "float32"
+    assert snapshot_from_named_tensors(snapshot.tensors).digest == snapshot.digest
+
+
+def test_shared_memory_transport_carries_tensor_frames():
+    state = {"w": TensorState("w", (2,), "float32", struct.pack("<ff", 1.0, 2.0))}
+    payload = serialize_tensor_states(state)
+    name = f"megarl_tensors_{uuid.uuid4().hex[:12]}"
+    transport = SharedMemoryTransport()
+    transport.send_bytes(payload, name)
+    assert transport.receive_bytes(name, unlink=True) == payload
+    with pytest.raises(FileNotFoundError):
+        transport.receive_bytes(name, unlink=False)
 
 
 def test_snapshot_from_model_captures_named_parameters():

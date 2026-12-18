@@ -24,6 +24,8 @@ from .contracts import TensorDescriptor, WeightUpdate
 
 FRAME_MAGIC = b"MGDP"
 FRAME_VERSION = 1
+TENSOR_FRAME_MAGIC = b"MGTS"
+TENSOR_FRAME_VERSION = 1
 _DIFF_BLOCK = 4096
 
 
@@ -66,20 +68,27 @@ def parameter_digest_for_tensors(tensors: dict[str, TensorState]) -> str:
     return hasher.hexdigest()
 
 
-def snapshot_from_model(model, version: int = 0) -> WeightSnapshot:
-    """Capture a model's named parameters into a canonical in-memory snapshot."""
+def snapshot_from_named_tensors(named_tensors, version: int = 0) -> WeightSnapshot:
+    """Capture named TensorPlay tensors (or ``TensorState`` entries)."""
 
     import tensorplay
 
-    named = getattr(model, "named_parameters", None)
-    if named is None:
-        raise TypeError("model must expose named_parameters()")
+    items = (
+        named_tensors.items()
+        if hasattr(named_tensors, "items")
+        else named_tensors
+    )
     tensors: dict[str, TensorState] = {}
-    for item in named():
+    for item in items:
         try:
             name, parameter = item
         except (TypeError, ValueError) as exc:
-            raise TypeError("named_parameters() must yield (name, tensor) pairs") from exc
+            raise TypeError(
+                "named tensors must be (name, tensor) pairs"
+            ) from exc
+        if isinstance(parameter, TensorState):
+            tensors[str(name)] = parameter
+            continue
         if not isinstance(parameter, tensorplay.Tensor):
             continue
         flat = parameter.detach().to("cpu").contiguous().reshape(-1)
@@ -92,8 +101,17 @@ def snapshot_from_model(model, version: int = 0) -> WeightSnapshot:
             raw,
         )
     if not tensors:
-        raise ValueError("model has no tensor parameters to snapshot")
+        raise ValueError("no tensors to snapshot")
     return WeightSnapshot.from_tensors(tensors, version=version)
+
+
+def snapshot_from_model(model, version: int = 0) -> WeightSnapshot:
+    """Capture a model's named parameters into a canonical in-memory snapshot."""
+
+    named = getattr(model, "named_parameters", None)
+    if named is None:
+        raise TypeError("model must expose named_parameters()")
+    return snapshot_from_named_tensors(named(), version=version)
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -399,6 +417,139 @@ def deserialize_delta(frame: bytes) -> WeightDelta:
     return WeightDelta(from_version, to_version, tuple(changes), digest)
 
 
+# --- in-memory tensor snapshot frame -------------------------------------
+# MAGIC(4) VER(u16) COUNT(u32)
+# [NAME_LEN(u16) NAME NDIM(u16) DIMS(u64*) DTYPE_LEN(u16) DTYPE
+#  DATA_LEN(u64) DATA]
+# CHECKSUM(32) = sha256(all bytes before it)
+
+
+def serialize_tensor_states(tensors) -> bytes:
+    """Serialize named :class:`TensorState` payloads for shared-memory transfer."""
+
+    if isinstance(tensors, WeightSnapshot):
+        tensors = tensors.tensors
+    if not isinstance(tensors, dict):
+        tensors = dict(tensors)
+    out = bytearray(TENSOR_FRAME_MAGIC)
+    out += struct.pack("!HI", TENSOR_FRAME_VERSION, len(tensors))
+    for name in sorted(tensors):
+        state = tensors[name]
+        name_bytes = str(name).encode("utf-8")
+        dtype_bytes = str(state.dtype).encode("utf-8")
+        shape = tuple(int(dim) for dim in state.shape)
+        if len(name_bytes) > 0xFFFF or len(dtype_bytes) > 0xFFFF:
+            raise ValueError("tensor name or dtype is too long for the frame")
+        out += struct.pack("!H", len(name_bytes)) + name_bytes
+        out += struct.pack("!H", len(shape))
+        for dim in shape:
+            out += struct.pack("!Q", dim)
+        out += struct.pack("!H", len(dtype_bytes)) + dtype_bytes
+        out += struct.pack("!Q", len(state.data))
+        out += state.data
+    out += hashlib.sha256(out).digest()
+    return bytes(out)
+
+
+def deserialize_tensor_states(frame: bytes) -> dict[str, TensorState]:
+    """Decode a tensor snapshot frame, rejecting checksum/trailing corruption."""
+
+    if len(frame) < 4 + 2 + 4 + 32 or frame[:4] != TENSOR_FRAME_MAGIC:
+        raise ValueError("not a megaRL tensor snapshot frame")
+    body, checksum = frame[:-32], frame[-32:]
+    if hashlib.sha256(body).digest() != checksum:
+        raise DigestMismatch("tensor snapshot frame checksum mismatch")
+    pos = 4
+    version, count = struct.unpack_from("!HI", frame, pos)
+    pos += 6
+    if version != TENSOR_FRAME_VERSION:
+        raise ValueError(f"unsupported tensor frame version: {version}")
+    tensors: dict[str, TensorState] = {}
+    for _ in range(count):
+        if pos + 2 > len(body):
+            raise ValueError("truncated tensor frame name length")
+        (name_len,) = struct.unpack_from("!H", frame, pos)
+        pos += 2
+        name = frame[pos : pos + name_len].decode("utf-8")
+        pos += name_len
+        if name in tensors:
+            raise ValueError(f"duplicate tensor name {name!r}")
+        (ndim,) = struct.unpack_from("!H", frame, pos)
+        pos += 2
+        dims = []
+        for _ in range(ndim):
+            (dim,) = struct.unpack_from("!Q", frame, pos)
+            pos += 8
+            dims.append(int(dim))
+        (dtype_len,) = struct.unpack_from("!H", frame, pos)
+        pos += 2
+        dtype = frame[pos : pos + dtype_len].decode("utf-8")
+        pos += dtype_len
+        (data_len,) = struct.unpack_from("!Q", frame, pos)
+        pos += 8
+        if pos + data_len > len(body):
+            raise ValueError("truncated tensor frame payload")
+        data = bytes(frame[pos : pos + data_len])
+        pos += data_len
+        tensors[name] = TensorState(name, tuple(dims), dtype, data)
+    if pos != len(body):
+        raise ValueError("tensor snapshot frame has trailing bytes")
+    return tensors
+
+
+def tensor_states_to_tensors(tensors) -> dict:
+    """Build TensorPlay tensors from deserialized :class:`TensorState` entries."""
+
+    import tensorplay as tp
+
+    if isinstance(tensors, WeightSnapshot):
+        tensors = tensors.tensors
+    aliases = {
+        "u8": "uint8",
+        "uint8": "uint8",
+        "i8": "int8",
+        "int8": "int8",
+        "u16": "uint16",
+        "uint16": "uint16",
+        "i16": "int16",
+        "int16": "int16",
+        "u32": "uint32",
+        "uint32": "uint32",
+        "i32": "int32",
+        "int32": "int32",
+        "u64": "uint64",
+        "uint64": "uint64",
+        "i64": "int64",
+        "int64": "int64",
+        "f16": "float16",
+        "half": "float16",
+        "float16": "float16",
+        "bf16": "bfloat16",
+        "bfloat16": "bfloat16",
+        "f32": "float32",
+        "float": "float32",
+        "float32": "float32",
+        "f64": "float64",
+        "double": "float64",
+        "float64": "float64",
+        "bool": "bool",
+        "BOOL": "bool",
+    }
+    out = {}
+    for name, state in tensors.items():
+        canonical = aliases.get(str(state.dtype))
+        if canonical is None:
+            raise ValueError(f"unsupported tensor dtype {state.dtype!r} for {name!r}")
+        dtype = getattr(tp, canonical, None)
+        if dtype is None:
+            raise ValueError(f"TensorPlay does not expose dtype {canonical!r}")
+        tensor = tp.frombuffer(memoryview(state.data), dtype=dtype)
+        if len(state.shape):
+            tensor = tensor.reshape(tuple(int(dim) for dim in state.shape))
+        out[str(name)] = tensor
+    return out
+
+
 def _serialize_delta(delta: WeightDelta) -> dict:
     """Legacy JSON form, kept for tooling compatibility."""
     return {
@@ -571,19 +722,19 @@ class FileSystemTransport:
 
 
 class SharedMemoryTransport:
-    """Same-node cross-process path: binary delta in POSIX shared memory."""
+    """Same-node cross-process path: binary frames in POSIX shared memory."""
 
-    def send(self, delta: WeightDelta, destination: str) -> None:
+    def send_bytes(self, payload: bytes, destination: str) -> None:
         from multiprocessing.shared_memory import SharedMemory
 
-        payload = serialize_delta(delta)
-        shm = SharedMemory(name=destination, create=True, size=len(payload))
+        shm = SharedMemory(name=destination, create=True, size=max(len(payload), 1))
         try:
-            shm.buf[: len(payload)] = payload
+            if payload:
+                shm.buf[: len(payload)] = payload
         finally:
             shm.close()
 
-    def receive(self, source: str, *, unlink: bool = True) -> WeightDelta:
+    def receive_bytes(self, source: str, *, unlink: bool = True) -> bytes:
         from multiprocessing.shared_memory import SharedMemory
 
         shm = SharedMemory(name=source, create=False)
@@ -596,7 +747,15 @@ class SharedMemoryTransport:
                     shm.unlink()
                 except FileNotFoundError:
                     pass
-        return deserialize_delta(payload)
+        return payload
+
+    def send(self, delta: WeightDelta, destination: str) -> None:
+        self.send_bytes(serialize_delta(delta), destination)
+
+    def receive(self, source: str, *, unlink: bool = True) -> WeightDelta:
+        return deserialize_delta(
+            self.receive_bytes(source, unlink=unlink)
+        )
 
 
 class WeightSyncCoordinator:

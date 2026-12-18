@@ -15,10 +15,10 @@ from megarl.weights import (
 
 def _snapshots():
     base = WeightSnapshot.from_tensors(
-        {"w": TensorState("w", (64,), "bfloat16", bytes(64))}, version=1
+        {"w": TensorState("w", (32,), "bfloat16", bytes(64))}, version=1
     )
     current = WeightSnapshot.from_tensors(
-        {"w": TensorState("w", (64,), "bfloat16", bytes([0] * 10 + [9] + [0] * 53))},
+        {"w": TensorState("w", (32,), "bfloat16", bytes([0] * 10 + [9] + [0] * 53))},
         version=2,
     )
     return base, current, compute_delta(base, current)
@@ -28,6 +28,7 @@ class DeltaRollout:
     def __init__(self) -> None:
         self.reloads: list[tuple] = []
         self.deltas: list[tuple] = []
+        self.tensor_updates: list[tuple] = []
 
     def generate(self, request):
         return []
@@ -39,6 +40,19 @@ class DeltaRollout:
         self, deltas, *, expected_digest=None, compute_digest=True
     ):
         self.deltas.append((deltas, expected_digest, compute_digest))
+        return {"ok": True, "digest": expected_digest}
+
+    def update_weights_from_tensors(
+        self,
+        tensors,
+        *,
+        expected_digest=None,
+        partial=False,
+        compute_digest=True,
+    ):
+        self.tensor_updates.append(
+            (tensors, expected_digest, partial, compute_digest)
+        )
         return {"ok": True, "digest": expected_digest}
 
 
@@ -96,6 +110,52 @@ def test_gateway_applies_shared_memory_weight_delta():
         assert rollout.deltas[-1][0] == delta
         assert rollout.deltas[-1][2] is False
         assert current.digest == delta.digest
+    finally:
+        gateway.close()
+
+
+def test_gateway_applies_in_memory_tensor_snapshot():
+    import struct
+
+    snapshot = WeightSnapshot.from_tensors(
+        {
+            "w": TensorState(
+                "w", (2,), "float32", struct.pack("<ff", 1.5, -2.0)
+            )
+        },
+        version=3,
+    )
+    rollout = DeltaRollout()
+    gateway = RustGateway(rollout)
+    gateway.start()
+    try:
+        name = f"megarl_tensors_test_{uuid.uuid4().hex[:12]}"
+        result = gateway.update_weights_from_tensors(snapshot, name=name)
+        assert result["ok"] is True
+        tensors, expected_digest, partial, compute_digest = (
+            rollout.tensor_updates[-1]
+        )
+        assert tensors["w"].tolist() == [1.5, -2.0]
+        assert expected_digest == snapshot.digest
+        assert partial is False
+        assert compute_digest is True
+        with pytest.raises(FileNotFoundError):
+            SharedMemory(name=name, create=False)
+
+        result = gateway.update_weights_from_tensors(
+            snapshot,
+            expected_digest="d" * 64,
+            partial=True,
+            compute_digest=False,
+        )
+        assert result["ok"] is True
+        _, expected_digest, partial, compute_digest = rollout.tensor_updates[-1]
+        assert expected_digest == "d" * 64
+        assert partial is True
+        assert compute_digest is False
+
+        with pytest.raises(ValueError, match="expected_digest"):
+            gateway.update_weights_from_tensors(snapshot, partial=True)
     finally:
         gateway.close()
 
@@ -181,6 +241,17 @@ def test_gateway_fans_out_path_and_delta_updates_to_all_workers():
         assert all(
             entry == ("/tmp/policy.mega", current.digest, True)
             for entry in rollout.reloads
+        )
+
+        result = gateway.update_weights_from_tensors(current)
+        assert result["ok"] is True
+        assert result["workers"] == 2
+        assert len(rollout.tensor_updates) == 2
+        assert all(
+            entry[1] == current.digest
+            and entry[2] is False
+            and entry[3] is True
+            for entry in rollout.tensor_updates
         )
     finally:
         gateway.close()

@@ -855,8 +855,11 @@ pub async fn update_weights(
         .filter(|value| !value.is_empty())
         .unwrap_or(default_transport)
         .to_string();
-    if shm_name.is_some() && transport != "shm" {
-        return bad_request("shm_name requires transport=shm");
+    if shm_name.is_some() && transport != "shm" && transport != "tensor" {
+        return bad_request("shm_name requires transport=shm or transport=tensor");
+    }
+    if transport == "tensor" && shm_name.is_none() {
+        return bad_request("transport=tensor requires shm_name");
     }
     let trusted_digest = match payload.get("compute_digest").and_then(Value::as_bool) {
         Some(compute) => !compute,
@@ -875,6 +878,7 @@ pub async fn update_weights(
         "path": path,
         "shm_name": shm_name,
         "trusted_digest": trusted_digest,
+        "partial": payload.get("partial").and_then(Value::as_bool).unwrap_or(false),
     });
     if let Err(e) = validate_payload(Kind::WeightUpdate, &message.to_string()) {
         return bad_request(format!("schema: {e}"));
@@ -1659,7 +1663,32 @@ mod tests {
         assert_eq!(sent["shm_name"], "megarl_delta_test");
         assert_eq!(sent["digest"], "b".repeat(64));
         assert_eq!(sent["trusted_digest"], true);
+        assert_eq!(sent["partial"], false);
         worker.abort();
+
+        let (addr, tensor_worker, tensor_sent) = weight_ack_worker().await;
+        let state = AppState::new(vec![addr]);
+        let response = update_weights(
+            State(state.clone()),
+            HeaderMap::new(),
+            Json(json!({
+                "shm_name": "megarl_tensors_test",
+                "transport": "tensor",
+                "expected_digest": "c".repeat(64),
+                "partial": true,
+                "abort_inflight": true,
+            })),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let sent = tensor_sent.await.unwrap();
+        assert_eq!(sent["transport"], "tensor");
+        assert_eq!(sent["path"], Value::Null);
+        assert_eq!(sent["shm_name"], "megarl_tensors_test");
+        assert_eq!(sent["digest"], "c".repeat(64));
+        assert_eq!(sent["partial"], true);
+        assert_eq!(sent["abort_inflight"], true);
+        tensor_worker.abort();
 
         let state = AppState::new(vec!["127.0.0.1:1".into()]);
         let invalid = update_weights(
@@ -1670,12 +1699,19 @@ mod tests {
         .await;
         assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
         let bad_transport = update_weights(
-            State(state),
+            State(state.clone()),
             HeaderMap::new(),
             Json(json!({"shm_name": "delta", "transport": "fs"})),
         )
         .await;
         assert_eq!(bad_transport.status(), StatusCode::BAD_REQUEST);
+        let missing_shm = update_weights(
+            State(state),
+            HeaderMap::new(),
+            Json(json!({"path": "/tmp/a", "transport": "tensor"})),
+        )
+        .await;
+        assert_eq!(missing_shm.status(), StatusCode::BAD_REQUEST);
     }
 
     #[test]

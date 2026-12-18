@@ -114,30 +114,51 @@ class FrameHandler(socketserver.BaseRequestHandler):
                             barrier_ms = int(
                                 (time.perf_counter() - fenced) * 1000
                             )
-                        if update.transport == "shm":
+                        if update.transport in ("shm", "tensor"):
                             if not update.shm_name:
-                                raise ValueError("missing shm_name for delta update")
-                            from .weights import (
-                                SharedMemoryTransport,
-                                apply_weight_delta_to_rollout,
-                            )
+                                raise ValueError(
+                                    "missing shm_name for shared-memory update"
+                                )
+                            from .weights import SharedMemoryTransport
 
                             # Broadcast fan-out has one shared segment per
                             # update; let the gateway client own its lifetime
                             # so every worker can read the same frame.
-                            delta = SharedMemoryTransport().receive(
-                                update.shm_name, unlink=False
-                            )
-                            if update.digest and delta.digest != update.digest:
-                                raise ValueError(
-                                    "received delta digest does not match expected digest"
+                            if update.transport == "shm":
+                                from .weights import apply_weight_delta_to_rollout
+
+                                delta = SharedMemoryTransport().receive(
+                                    update.shm_name, unlink=False
                                 )
-                            apply_started = time.perf_counter()
-                            apply_weight_delta_to_rollout(
-                                self.server.rollout,
-                                delta,
-                                compute_digest=not update.trusted_digest,
-                            )
+                                if update.digest and delta.digest != update.digest:
+                                    raise ValueError(
+                                        "received delta digest does not match "
+                                        "expected digest"
+                                    )
+                                apply_started = time.perf_counter()
+                                apply_weight_delta_to_rollout(
+                                    self.server.rollout,
+                                    delta,
+                                    compute_digest=not update.trusted_digest,
+                                )
+                            else:
+                                from .weights import (
+                                    deserialize_tensor_states,
+                                    tensor_states_to_tensors,
+                                )
+
+                                payload = SharedMemoryTransport().receive_bytes(
+                                    update.shm_name, unlink=False
+                                )
+                                states = deserialize_tensor_states(payload)
+                                tensors = tensor_states_to_tensors(states)
+                                apply_started = time.perf_counter()
+                                self.server.rollout.update_weights_from_tensors(
+                                    tensors,
+                                    expected_digest=update.digest or None,
+                                    partial=update.partial,
+                                    compute_digest=not update.trusted_digest,
+                                )
                         else:
                             if not update.path:
                                 raise ValueError("missing checkpoint path")

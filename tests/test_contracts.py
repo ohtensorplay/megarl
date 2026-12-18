@@ -185,6 +185,7 @@ def test_weight_update_carries_source_fields():
         abort_inflight=False,
         shm_name="megarl_delta_handle",
         trusted_digest=True,
+        partial=True,
     )
     contracts.validate(message)
     kind, decoded = contracts.decode(contracts.encode(message))
@@ -193,6 +194,7 @@ def test_weight_update_carries_source_fields():
     assert decoded.path is None
     assert decoded.shm_name == "megarl_delta_handle"
     assert decoded.trusted_digest is True
+    assert decoded.partial is True
 
 
 def test_weight_update_decode_defaults_legacy_source_fields():
@@ -212,3 +214,4 @@ def test_weight_update_decode_defaults_legacy_source_fields():
     assert decoded.path is None
     assert decoded.shm_name is None
     assert decoded.trusted_digest is False
+    assert decoded.partial is False

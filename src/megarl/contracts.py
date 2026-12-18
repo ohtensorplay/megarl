@@ -145,6 +145,7 @@ class WeightUpdate:
     path: str | None = None
     shm_name: str | None = None
     trusted_digest: bool = False
+    partial: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -270,6 +271,7 @@ def decode(frame: bytes) -> tuple[str, Any]:
         data.setdefault("path", None)
         data.setdefault("shm_name", None)
         data.setdefault("trusted_digest", False)
+        data.setdefault("partial", False)
         data["tensors"] = [TensorDescriptor(**t) for t in data["tensors"]]
     elif kind == "AgentTrajectory":
         data.setdefault("reward", None)

@@ -168,7 +168,6 @@ class RustGateway:
         if self.port is None:
             raise RuntimeError("gateway is not started")
         import uuid
-        from multiprocessing.shared_memory import SharedMemory
 
         from .weights import SharedMemoryTransport
 
@@ -186,18 +185,63 @@ class RustGateway:
                 token=self.token,
             )
         finally:
-            # Workers read the broadcast frame without unlinking; the client
-            # owns the segment lifetime and cleans it up after the response.
-            try:
-                shm = SharedMemory(name=shm_name, create=False)
-            except FileNotFoundError:
-                pass
-            else:
-                try:
-                    shm.close()
-                    shm.unlink()
-                except FileNotFoundError:
-                    pass
+            _drop_shared_memory(shm_name)
+
+    def update_weights_from_tensors(
+        self,
+        tensors,
+        *,
+        name: str | None = None,
+        expected_digest: str | None = None,
+        partial: bool = False,
+        abort_inflight: bool = False,
+        compute_digest: bool = True,
+    ) -> dict:
+        """Publish an in-memory tensor snapshot over shared memory and apply it.
+
+        ``tensors`` may be a :class:`WeightSnapshot`, a mapping of
+        ``TensorState`` entries, or a mapping of named TensorPlay tensors.
+        With ``partial=True`` only the supplied checkpoint tensors are applied,
+        so the caller must supply the full-model ``expected_digest``.
+        """
+        if self.port is None:
+            raise RuntimeError("gateway is not started")
+        if partial and expected_digest is None:
+            raise ValueError(
+                "partial tensor updates require expected_digest for the full model"
+            )
+        import uuid
+
+        from .weights import (
+            SharedMemoryTransport,
+            WeightSnapshot,
+            serialize_tensor_states,
+            snapshot_from_named_tensors,
+        )
+
+        if isinstance(tensors, WeightSnapshot):
+            snapshot = tensors
+        else:
+            snapshot = snapshot_from_named_tensors(tensors)
+        digest = expected_digest if expected_digest is not None else snapshot.digest
+        payload = serialize_tensor_states(snapshot)
+        shm_name = name or f"megarl_tensors_{uuid.uuid4().hex}"
+        SharedMemoryTransport().send_bytes(payload, shm_name)
+        try:
+            return post_json(
+                f"http://127.0.0.1:{self.port}/rollout/weights",
+                {
+                    "transport": "tensor",
+                    "shm_name": shm_name,
+                    "expected_digest": digest,
+                    "partial": bool(partial),
+                    "abort_inflight": abort_inflight,
+                    "compute_digest": compute_digest,
+                },
+                token=self.token,
+            )
+        finally:
+            _drop_shared_memory(shm_name)
 
     def pause_rollout(
         self, *, offload: bool = True, drain_ms: int = 30_000, timeout_ms: int = 120_000
@@ -242,6 +286,23 @@ class RustGateway:
 
 def _auth_headers(token: str | None) -> dict[str, str]:
     return {"Authorization": f"Bearer {token}"} if token else {}
+
+
+def _drop_shared_memory(name: str) -> None:
+    """Unlink a shared-memory segment owned by a gateway response client."""
+    from multiprocessing.shared_memory import SharedMemory
+
+    # Workers read broadcast frames without unlinking; the client owns the
+    # segment lifetime and cleans it up after the response.
+    try:
+        shm = SharedMemory(name=name, create=False)
+    except FileNotFoundError:
+        return
+    try:
+        shm.close()
+        shm.unlink()
+    except FileNotFoundError:
+        pass
 
 
 def post_json(url: str, payload: dict, *, token: str | None = None, timeout: float = 10.0) -> dict:

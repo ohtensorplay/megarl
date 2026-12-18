@@ -327,7 +327,7 @@ pub struct TensorDescriptor {
 pub struct WeightUpdate {
     pub from_version: u64,
     pub to_version: u64,
-    /// ipc | nccl | shm | fs | rdma
+    /// ipc | nccl | shm | tensor | fs | rdma
     pub transport: String,
     /// SHA-256 hex of the new weight set; must verify after apply.
     pub digest: String,
@@ -342,6 +342,9 @@ pub struct WeightUpdate {
     /// Trust a trainer-supplied digest instead of rescanning resident weights.
     #[serde(default)]
     pub trusted_digest: bool,
+    /// For in-memory tensor updates: apply only the supplied checkpoint tensors.
+    #[serde(default)]
+    pub partial: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -744,6 +747,7 @@ mod tests {
             path: None,
             shm_name: Some("megarl_delta_abc".to_string()),
             trusted_digest: true,
+            partial: true,
         };
         let frame = encode(Kind::WeightUpdate, &update).unwrap();
         let (kind, decoded) = decode_typed::<WeightUpdate>(&frame).unwrap();
