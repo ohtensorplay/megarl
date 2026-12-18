@@ -68,6 +68,7 @@ class AsyncController:
         trainer: Trainer,
         telemetry: Telemetry | None = None,
         weight_path: str | None = None,
+        weight_sync=None,
         sample_builder=None,
         batch_packer=None,
         queue=None,
@@ -83,6 +84,7 @@ class AsyncController:
         self.batch_packer = batch_packer or pack_with_order
         self.telemetry = telemetry or Telemetry()
         self.weight_path = weight_path
+        self.weight_sync = weight_sync
         self.offpolicy_budget = (
             config.max_offpolicy_tokens
             if config.max_offpolicy_tokens is not None
@@ -367,7 +369,33 @@ class AsyncController:
                     )
         self.accepted_tokens += token_count
         self.version += 1
-        if self.weight_path is not None:
+        if self.weight_sync is not None:
+            sync = self.weight_sync
+            if hasattr(sync, "sync"):
+                outcome = await asyncio.to_thread(
+                    sync.sync, self.rollout, self.trainer, self.version
+                )
+            else:
+                outcome = await asyncio.to_thread(
+                    sync, self.rollout, self.trainer, self.version
+                )
+            digest = (
+                outcome.get("digest")
+                if isinstance(outcome, dict)
+                else None
+            )
+            self.model_version = digest or str(self.version)
+            self.telemetry.emit(
+                "weight_sync",
+                version=self.version,
+                digest=digest,
+                changed_bytes=(
+                    outcome.get("changed_bytes", 0)
+                    if isinstance(outcome, dict)
+                    else None
+                ),
+            )
+        elif self.weight_path is not None:
             await asyncio.to_thread(self.rollout.reload_weights, self.weight_path)
             self.model_version = self.weight_path
             self.telemetry.emit("weight_reload", version=self.version)

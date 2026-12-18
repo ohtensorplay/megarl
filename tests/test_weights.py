@@ -4,14 +4,17 @@ import pytest
 
 from megarl import contracts
 from megarl.weights import (
+    DeltaWeightSync,
     DigestMismatch,
     FileSystemTransport,
     TensorState,
     WeightSnapshot,
+    WeightSyncCoordinator,
     apply_delta,
     apply_weight_delta_to_rollout,
     compute_delta,
     parameter_digest_for_tensors,
+    snapshot_from_model,
 )
 
 
@@ -99,3 +102,69 @@ def test_apply_weight_delta_to_rollout_forwards_delta_and_digest():
     assert rollout.calls[-1] == (delta, delta.digest, True)
     apply_weight_delta_to_rollout(rollout, delta, compute_digest=False)
     assert rollout.calls[-1] == (delta, delta.digest, False)
+
+
+class _TinyModel:
+    def __init__(self):
+        import tensorplay as tp
+
+        self.weight = tp.tensor([1.0, 2.0, 3.0, 4.0], dtype=tp.float32)
+        self.bias = tp.tensor([0.5, -0.5], dtype=tp.float32)
+
+    def named_parameters(self):
+        return iter((("weight", self.weight), ("bias", self.bias)))
+
+
+class _DeltaRollout:
+    def __init__(self):
+        self.calls = []
+
+    def apply_weight_deltas(self, deltas, *, expected_digest=None, compute_digest=True):
+        self.calls.append((deltas, expected_digest, compute_digest))
+        return {"ok": True, "digest": expected_digest}
+
+
+def test_snapshot_from_model_captures_named_parameters():
+    import tensorplay as tp
+
+    model = _TinyModel()
+    snapshot = snapshot_from_model(model, version=3)
+    assert snapshot.version == 3
+    assert set(snapshot.tensors) == {"weight", "bias"}
+    assert snapshot.tensors["weight"].shape == (4,)
+    assert snapshot.tensors["weight"].dtype == "float32"
+    assert snapshot.tensors["weight"].data == bytes(
+        memoryview(model.weight.view(tp.uint8).numpy()).cast("B")
+    )
+    assert len(snapshot.digest) == 64
+
+
+def test_delta_weight_sync_publishes_and_applies_only_changed_bytes():
+    import tensorplay as tp
+
+    model = _TinyModel()
+    baseline = snapshot_from_model(model, version=0)
+    coordinator = WeightSyncCoordinator(baseline)
+    rollout = _DeltaRollout()
+    sync = DeltaWeightSync(coordinator=coordinator)
+
+    initial = sync.sync(rollout, model, version=0)
+    assert initial["noop"] is True
+    assert rollout.calls == []
+
+    with tp.no_grad():
+        model.weight.copy_(model.weight + 1.0)
+    result = sync.sync(rollout, model, version=1)
+    assert result["changed_tensors"] == 1
+    assert 0 < result["changed_bytes"] <= 16
+    deltas, expected_digest, compute_digest = rollout.calls[-1]
+    assert expected_digest == result["digest"]
+    assert deltas.digest == result["digest"]
+    assert deltas.changed_bytes == result["changed_bytes"]
+    assert compute_digest is True
+    assert coordinator.status()["base_version"] == 1
+    assert sync.baseline == snapshot_from_model(model, version=1)
+
+    unchanged = sync.sync(rollout, model, version=2)
+    assert unchanged["noop"] is True
+    assert len(rollout.calls) == 1

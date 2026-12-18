@@ -66,6 +66,36 @@ def parameter_digest_for_tensors(tensors: dict[str, TensorState]) -> str:
     return hasher.hexdigest()
 
 
+def snapshot_from_model(model, version: int = 0) -> WeightSnapshot:
+    """Capture a model's named parameters into a canonical in-memory snapshot."""
+
+    import tensorplay
+
+    named = getattr(model, "named_parameters", None)
+    if named is None:
+        raise TypeError("model must expose named_parameters()")
+    tensors: dict[str, TensorState] = {}
+    for item in named():
+        try:
+            name, parameter = item
+        except (TypeError, ValueError) as exc:
+            raise TypeError("named_parameters() must yield (name, tensor) pairs") from exc
+        if not isinstance(parameter, tensorplay.Tensor):
+            continue
+        flat = parameter.detach().to("cpu").contiguous().reshape(-1)
+        raw = bytes(memoryview(flat.view(tensorplay.uint8).numpy()).cast("B"))
+        dtype = str(parameter.dtype).split(".")[-1]
+        tensors[str(name)] = TensorState(
+            str(name),
+            tuple(int(dim) for dim in parameter.shape),
+            dtype,
+            raw,
+        )
+    if not tensors:
+        raise ValueError("model has no tensor parameters to snapshot")
+    return WeightSnapshot.from_tensors(tensors, version=version)
+
+
 @dataclasses.dataclass(frozen=True, slots=True)
 class WeightSnapshot:
     tensors: dict[str, TensorState]
@@ -418,6 +448,101 @@ def apply_weight_delta_to_rollout(
         expected_digest=delta.digest,
         compute_digest=compute_digest,
     )
+
+
+class DeltaWeightSync:
+    """Publish trainer model changes as sparse deltas to a rollout engine.
+
+    Capture the baseline before training with :meth:`capture` (or pass an
+    existing snapshot). Each :meth:`sync` snapshots the trainer's policy,
+    computes a block-indexed sparse delta, optionally publishes it through a
+    :class:`WeightSyncCoordinator` and transport, and applies it in place to
+    the rollout with digest verification. No checkpoint is staged on disk.
+    """
+
+    def __init__(
+        self,
+        *,
+        baseline: WeightSnapshot | None = None,
+        coordinator: WeightSyncCoordinator | None = None,
+        transport: WeightTransport | None = None,
+        destination: str | None = None,
+        compute_digest: bool = True,
+        abort_inflight: bool = False,
+    ) -> None:
+        self.baseline = baseline
+        self.coordinator = coordinator
+        self.transport = transport
+        self.destination = destination
+        self.compute_digest = compute_digest
+        self.abort_inflight = abort_inflight
+        self.last_delta: WeightDelta | None = None
+
+    def capture(self, model, version: int = 0) -> WeightSnapshot:
+        """Record the current model weights as the delta baseline."""
+        self.baseline = snapshot_from_model(model, version)
+        return self.baseline
+
+    def sync(
+        self,
+        rollout,
+        trainer_or_model,
+        version: int,
+        *,
+        snapshot: WeightSnapshot | None = None,
+    ) -> dict:
+        if snapshot is not None:
+            current = snapshot
+        else:
+            model = getattr(trainer_or_model, "policy", None)
+            if model is None:
+                model = getattr(trainer_or_model, "model", trainer_or_model)
+            current = snapshot_from_model(model, version)
+        if self.baseline is None:
+            self.baseline = current
+            return {
+                "ok": True,
+                "initial": True,
+                "noop": True,
+                "version": current.version,
+                "digest": current.digest,
+                "changed_bytes": 0,
+                "changed_tensors": 0,
+            }
+        delta = compute_delta(self.baseline, current, to_version=version)
+        frame = serialize_delta(delta) if self.transport is not None else None
+        if self.coordinator is not None:
+            self.coordinator.publish(delta, frame=frame)
+        if delta.changes:
+            if self.transport is not None:
+                if self.destination is None:
+                    raise ValueError(
+                        "DeltaWeightSync transport requires a destination"
+                    )
+                self.transport.send(delta, self.destination)
+            if self.abort_inflight:
+                abort = getattr(rollout, "abort_inflight", None)
+                if abort is not None:
+                    abort()
+            result = apply_weight_delta_to_rollout(
+                rollout, delta, compute_digest=self.compute_digest
+            )
+            payload = dict(result) if isinstance(result, dict) else {"ok": True}
+        else:
+            payload = {"ok": True, "noop": True}
+        if self.coordinator is not None:
+            self.coordinator.commit()
+        self.baseline = current
+        self.last_delta = delta
+        payload.update(
+            {
+                "version": version,
+                "digest": delta.digest,
+                "changed_bytes": delta.changed_bytes,
+                "changed_tensors": len(delta.changes),
+            }
+        )
+        return payload
 
 
 class WeightTransport(Protocol):

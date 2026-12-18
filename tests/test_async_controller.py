@@ -85,3 +85,58 @@ def test_payload_queue_leases_and_reclaim():
     assert len(reclaimed) == 1 and reclaimed[0].request_id == record.request_id
     assert queue.reclaim() == []
     assert len(queue) == 0
+
+
+def test_async_controller_can_sync_weights_with_sparse_deltas():
+    import tensorplay as tp
+
+    from megarl.weights import DeltaWeightSync
+
+    class Policy:
+        def __init__(self):
+            self.weight = tp.tensor([1.0, 2.0], dtype=tp.float32)
+
+        def named_parameters(self):
+            return iter((("weight", self.weight),))
+
+    class SyncTrainer(FakeTrainer):
+        def __init__(self):
+            self.policy = Policy()
+
+        def update(self, batch, advantages, *, clip_ratio, kl_coef):
+            with tp.no_grad():
+                self.policy.weight.copy_(self.policy.weight + 1.0)
+            return super().update(batch, advantages, clip_ratio=clip_ratio, kl_coef=kl_coef)
+
+    class SyncRollout(FakeRollout):
+        def __init__(self):
+            super().__init__()
+            self.syncs = []
+
+        def apply_weight_deltas(self, deltas, *, expected_digest=None, compute_digest=True):
+            self.syncs.append((deltas, expected_digest, compute_digest))
+            return {"ok": True, "digest": expected_digest}
+
+    telemetry = Telemetry()
+    rollout = SyncRollout()
+    trainer = SyncTrainer()
+    sync = DeltaWeightSync()
+    sync.capture(trainer.policy, version=0)
+    controller = AsyncController(
+        AsyncControllerConfig(group_size=2, max_tokens_per_batch=64),
+        rollout=rollout,
+        reward_fn=lambda record: 1.0 if record.token_ids[0] == 10 else 0.0,
+        trainer=trainer,
+        telemetry=telemetry,
+        weight_sync=sync,
+    )
+
+    async def scenario():
+        return await controller.step([Prompt(1, [1, 2])])
+
+    first = asyncio.run(scenario())
+    assert first is not None and first.version == 1
+    assert len(rollout.syncs) == 1
+    assert rollout.syncs[0][0].digest == rollout.syncs[0][1]
+    assert controller.model_version == rollout.syncs[0][1]
+    assert any(event["event"] == "weight_sync" for event in telemetry.events)

@@ -121,6 +121,7 @@ class Controller:
         trainer: Trainer,
         telemetry: Telemetry | None = None,
         weight_path: str | None = None,
+        weight_sync=None,
         sample_builder=None,
         batch_packer=None,
     ) -> None:
@@ -135,6 +136,7 @@ class Controller:
         self.batch_packer = batch_packer or pack_with_order
         self.telemetry = telemetry or Telemetry()
         self.weight_path = weight_path
+        self.weight_sync = weight_sync
         self.offpolicy_budget = (
             config.max_offpolicy_tokens
             if config.max_offpolicy_tokens is not None
@@ -348,7 +350,29 @@ class Controller:
         self.accepted_tokens += sum(len(record.token_ids) for group in groups for record in group)
         self.version += 1
         self.run_tokens = 0
-        if self.weight_path is not None:
+        if self.weight_sync is not None:
+            sync = self.weight_sync
+            if hasattr(sync, "sync"):
+                outcome = sync.sync(self.rollout, self.trainer, self.version)
+            else:
+                outcome = sync(self.rollout, self.trainer, self.version)
+            digest = (
+                outcome.get("digest")
+                if isinstance(outcome, dict)
+                else None
+            )
+            self.model_version = digest or str(self.version)
+            self.telemetry.emit(
+                "weight_sync",
+                version=self.version,
+                digest=digest,
+                changed_bytes=(
+                    outcome.get("changed_bytes", 0)
+                    if isinstance(outcome, dict)
+                    else None
+                ),
+            )
+        elif self.weight_path is not None:
             self.rollout.reload_weights(self.weight_path)
             self.model_version = self.weight_path
             self.telemetry.emit("weight_reload", version=self.version, path=self.weight_path)

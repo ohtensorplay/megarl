@@ -137,3 +137,60 @@ def test_zero_variance_group_is_dropped():
     assert result.token_count == 0
     assert trainer.batches == []  # no wasted forward/backward
     assert controller.version == 1
+
+
+def test_controller_can_sync_weights_with_sparse_deltas():
+    import tensorplay as tp
+
+    from megarl.weights import DeltaWeightSync, snapshot_from_model
+
+    class Policy:
+        def __init__(self):
+            self.weight = tp.tensor([1.0, 2.0], dtype=tp.float32)
+
+        def named_parameters(self):
+            return iter((("weight", self.weight),))
+
+    class SyncTrainer(FakeTrainer):
+        def __init__(self):
+            super().__init__()
+            self.policy = Policy()
+
+        def update(self, batch, advantages, *, clip_ratio, kl_coef):
+            with tp.no_grad():
+                self.policy.weight.copy_(self.policy.weight + 1.0)
+            return super().update(batch, advantages, clip_ratio=clip_ratio, kl_coef=kl_coef)
+
+    class SyncRollout(FakeRollout):
+        def __init__(self):
+            super().__init__()
+            self.syncs = []
+
+        def apply_weight_deltas(self, deltas, *, expected_digest=None, compute_digest=True):
+            self.syncs.append((deltas, expected_digest, compute_digest))
+            return {"ok": True, "digest": expected_digest}
+
+    telemetry = Telemetry()
+    rollout = SyncRollout()
+    trainer = SyncTrainer()
+    sync = DeltaWeightSync()
+    sync.capture(trainer.policy, version=0)
+    controller = Controller(
+        ControllerConfig(group_size=2, max_tokens_per_batch=64),
+        rollout=rollout,
+        reward_fn=lambda record: 1.0 if record.token_ids[0] == 10 else 0.0,
+        trainer=trainer,
+        telemetry=telemetry,
+        weight_sync=sync,
+    )
+    result = controller.step([Prompt(1, [1, 2])])
+    assert result is not None and result.version == 1
+    assert len(rollout.syncs) == 1
+    deltas, expected_digest, compute_digest = rollout.syncs[0]
+    assert deltas.digest == expected_digest
+    assert controller.model_version == expected_digest
+    assert compute_digest is True
+    assert any(
+        event["event"] == "weight_sync" and event["version"] == 1
+        for event in telemetry.events
+    )
