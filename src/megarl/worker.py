@@ -90,16 +90,30 @@ class FrameHandler(socketserver.BaseRequestHandler):
                     data = json.loads(payload_json)
                     update = WeightUpdate(**data)
                     started = time.perf_counter()
-                    # Only an explicitly fenced engine has a barrier to time.
-                    lifecycle = self.server.lifecycle
                     barrier_ms = 0
-                    if lifecycle is not None and lifecycle.snapshot().phase != "running":
-                        fenced = time.perf_counter()
-                        lifecycle.wait_drained(timeout_ms=5_000)
-                        barrier_ms = int((time.perf_counter() - fenced) * 1000)
                     error: str | None = None
                     apply_started: float | None = None
                     try:
+                        if update.abort_inflight:
+                            abort = getattr(
+                                self.server.rollout, "abort_inflight", None
+                            )
+                            if abort is None:
+                                raise RuntimeError(
+                                    "rollout does not support abort_inflight"
+                                )
+                            abort()
+                        # Only an explicitly fenced engine has a barrier to time.
+                        lifecycle = self.server.lifecycle
+                        if (
+                            lifecycle is not None
+                            and lifecycle.snapshot().phase != "running"
+                        ):
+                            fenced = time.perf_counter()
+                            lifecycle.wait_drained(timeout_ms=5_000)
+                            barrier_ms = int(
+                                (time.perf_counter() - fenced) * 1000
+                            )
                         if update.transport == "shm":
                             if not update.shm_name:
                                 raise ValueError("missing shm_name for delta update")

@@ -26,11 +26,17 @@ class FakeEngine:
         self.logprobs = logprobs
         self.with_terminal = with_terminal
         self.submitted: list[str] = []
+        self.cancelled: list[str] = []
+        self.fingerprints: list[str] = []
 
     def add_request(self, tokens, *, max_new_tokens, sampling, request_id, **kwargs):
         assert sampling["logprobs"] is True
         self.submitted.append(request_id)
+        self.fingerprints.append(kwargs.get("prefix_fingerprint"))
         return request_id
+
+    def cancel(self, request_id):
+        self.cancelled.append(request_id)
 
     def update_weights(self, path, *, expected_digest=None, compute_digest=True):
         self.updated = (path, expected_digest, compute_digest)
@@ -108,6 +114,9 @@ def test_n_fans_out_with_shared_prefix():
     assert len(records) == 3
     assert len(engine.submitted) == 0  # all consumed
     assert [r.request_id for r in records] == [1, 1, 1]
+    assert len(set(engine.fingerprints)) == 1
+    assert len(engine.fingerprints[0]) == 64
+    int(engine.fingerprints[0], 16)
 
 
 def test_refuses_misaligned_logprobs():
@@ -158,3 +167,23 @@ def test_lifecycle_offload_and_resume_use_vmm_sleep_wake():
     assert lifecycle.apply("resume", epoch=2, offload=True, drain_ms=1000)["ok"]
     assert engine.woke is True
     assert lifecycle.phase == "running"
+
+
+def test_abort_inflight_cancels_tracked_requests():
+    engine = FakeEngine()
+    obj = adapter(engine, iter([0] * 10))
+    assert obj.abort_inflight() == {"ok": True, "aborted": 0, "remaining": 0}
+
+    obj._active_requests.update({"1:0", "1:1"})
+    result = obj.abort_inflight()
+    assert result == {"ok": True, "aborted": 2, "remaining": 0}
+    assert sorted(engine.cancelled) == ["1:0", "1:1"]
+    assert obj._active_requests == set()
+
+
+def test_generate_clears_active_request_tracking():
+    engine = FakeEngine()
+    obj = adapter(engine, iter([0] * 10))
+    records = list(obj.generate(request(n=2)))
+    assert len(records) == 2
+    assert obj._active_requests == set()

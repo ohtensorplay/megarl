@@ -123,3 +123,36 @@ def test_gateway_rejects_conflicting_weight_sources():
         assert excinfo.value.code == 400
     finally:
         gateway.close()
+
+
+def test_gateway_abort_inflight_runs_before_weight_reload():
+    class AbortRollout(DeltaRollout):
+        def __init__(self):
+            super().__init__()
+            self.events: list[str] = []
+
+        def abort_inflight(self):
+            self.events.append("abort")
+            return {"ok": True, "aborted": 3, "remaining": 0}
+
+        def reload_weights(self, path, *, expected_digest=None, compute_digest=True):
+            self.events.append("reload")
+            super().reload_weights(
+                path,
+                expected_digest=expected_digest,
+                compute_digest=compute_digest,
+            )
+
+    rollout = AbortRollout()
+    gateway = RustGateway(rollout)
+    port = gateway.start()
+    try:
+        result = gateway.reload_weights(
+            "/tmp/policy.mega", abort_inflight=True
+        )
+        assert result["ok"] is True
+        assert rollout.events == ["abort", "reload"]
+        assert rollout.reloads[-1] == ("/tmp/policy.mega", None, True)
+        assert port > 0
+    finally:
+        gateway.close()
