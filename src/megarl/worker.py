@@ -122,7 +122,12 @@ class FrameHandler(socketserver.BaseRequestHandler):
                                 apply_weight_delta_to_rollout,
                             )
 
-                            delta = SharedMemoryTransport().receive(update.shm_name)
+                            # Broadcast fan-out has one shared segment per
+                            # update; let the gateway client own its lifetime
+                            # so every worker can read the same frame.
+                            delta = SharedMemoryTransport().receive(
+                                update.shm_name, unlink=False
+                            )
                             if update.digest and delta.digest != update.digest:
                                 raise ValueError(
                                     "received delta digest does not match expected digest"
@@ -169,7 +174,8 @@ class FrameHandler(socketserver.BaseRequestHandler):
                         )
                     )
                     if error is not None:
-                        raise RuntimeError(error)
+                        self.request.sendall(ZERO_LENGTH)
+                        return
                 elif kind == "HealthCheck":
                     # Echo the nonce without touching the rollout engine so the
                     # gateway can prove this worker is responsive right now.

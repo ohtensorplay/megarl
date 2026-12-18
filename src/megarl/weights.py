@@ -458,7 +458,7 @@ class SharedMemoryTransport:
         finally:
             shm.close()
 
-    def receive(self, source: str) -> WeightDelta:
+    def receive(self, source: str, *, unlink: bool = True) -> WeightDelta:
         from multiprocessing.shared_memory import SharedMemory
 
         shm = SharedMemory(name=source, create=False)
@@ -466,7 +466,11 @@ class SharedMemoryTransport:
             payload = bytes(shm.buf[: shm.size])
         finally:
             shm.close()
-            shm.unlink()
+            if unlink:
+                try:
+                    shm.unlink()
+                except FileNotFoundError:
+                    pass
         return deserialize_delta(payload)
 
 

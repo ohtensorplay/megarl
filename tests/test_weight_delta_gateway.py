@@ -156,3 +156,54 @@ def test_gateway_abort_inflight_runs_before_weight_reload():
         assert port > 0
     finally:
         gateway.close()
+
+
+def test_gateway_fans_out_path_and_delta_updates_to_all_workers():
+    base, current, delta = _snapshots()
+    rollout = DeltaRollout()
+    gateway = RustGateway(rollout, workers=2)
+    gateway.start()
+    try:
+        result = gateway.apply_weight_delta(delta)
+        assert result["ok"] is True
+        assert result["workers"] == 2
+        assert len(rollout.deltas) == 2
+        assert all(entry[0] == delta for entry in rollout.deltas)
+        assert all(entry[1] == delta.digest for entry in rollout.deltas)
+        assert all(entry[2] is True for entry in rollout.deltas)
+
+        result = gateway.reload_weights(
+            "/tmp/policy.mega", expected_digest=current.digest
+        )
+        assert result["ok"] is True
+        assert result["workers"] == 2
+        assert len(rollout.reloads) == 2
+        assert all(
+            entry == ("/tmp/policy.mega", current.digest, True)
+            for entry in rollout.reloads
+        )
+    finally:
+        gateway.close()
+
+
+def test_gateway_surfaces_worker_weight_update_error():
+    from urllib.error import HTTPError
+
+    class FailingRollout(DeltaRollout):
+        def reload_weights(self, path, *, expected_digest=None, compute_digest=True):
+            raise ValueError("bad checkpoint")
+
+    gateway = RustGateway(FailingRollout())
+    port = gateway.start()
+    try:
+        with pytest.raises(HTTPError) as excinfo:
+            gateway.reload_weights("/tmp/policy.mega")
+        assert excinfo.value.code == 502
+        import json
+
+        body = json.loads(excinfo.value.read().decode())
+        assert body["ok"] is False
+        assert "bad checkpoint" in body["failures"][0]["error"]
+        assert port > 0
+    finally:
+        gateway.close()

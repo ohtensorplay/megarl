@@ -883,75 +883,161 @@ pub async fn update_weights(
         Ok(frame) => frame,
         Err(e) => return bad_request(format!("frame: {e}")),
     };
-    let worker = state.worker_for(None);
+    // Fan the update out to every worker in the pool so replicas (and TP
+    // ranks) never serve mixed policy versions after a reload.
+    let workers = state.worker_list();
     let route_ms = route_started.elapsed().as_millis() as u64;
     let started = std::time::Instant::now();
-    let outcome = forward(&worker, frame, state.worker_timeout, state.max_frame_bytes).await;
-    let wire_ms = started.elapsed().as_millis() as u64;
-    state.metrics.weight_reload_ms.store(wire_ms, Ordering::Relaxed);
+    let mut tasks = Vec::with_capacity(workers.len());
+    for worker in workers.iter().cloned() {
+        let frame = frame.clone();
+        let state = state.clone();
+        tasks.push(tokio::spawn(async move {
+            let worker_started = std::time::Instant::now();
+            let outcome = forward(
+                &worker,
+                frame,
+                state.worker_timeout,
+                state.max_frame_bytes,
+            )
+            .await;
+            let wire_ms = worker_started.elapsed().as_millis() as u64;
+            (worker, outcome, wire_ms)
+        }));
+    }
+    let mut outcomes: Vec<(String, Result<Vec<Vec<u8>>, String>, u64)> =
+        Vec::with_capacity(workers.len());
+    for (worker, task) in workers.into_iter().zip(tasks) {
+        match task.await {
+            Ok(outcome) => outcomes.push(outcome),
+            Err(e) => outcomes.push((
+                worker,
+                Err(format!("weight update task failed: {e}")),
+                0,
+            )),
+        }
+    }
+    let wall_ms = started.elapsed().as_millis() as u64;
+    state.metrics.weight_reload_ms.store(wall_ms, Ordering::Relaxed);
     state.metrics
         .weight_reload_total_ms
-        .fetch_add(wire_ms, Ordering::Relaxed);
+        .fetch_add(wall_ms, Ordering::Relaxed);
     state.metrics
         .weight_reload_max_ms
-        .fetch_max(wire_ms, Ordering::Relaxed);
+        .fetch_max(wall_ms, Ordering::Relaxed);
     state.metrics
         .weight_reload_route_ms
         .store(route_ms, Ordering::Relaxed);
 
-    // The worker echoes a `WeightUpdateAck` before the terminating zero frame.
-    // Absence is fine (older workers): all phase counters then stay at zero.
-    let ack = outcome.as_ref().ok().and_then(|replies| {
-        replies.iter().rev().find_map(|frame| {
-            let (kind, value) = decode(frame).ok()?;
-            if kind == Kind::WeightUpdateAck {
-                serde_json::from_value::<WeightUpdateAck>(value).ok()
-            } else {
-                None
+    let mut failures: Vec<Value> = Vec::new();
+    let mut results: Vec<Value> = Vec::new();
+    let mut max_pause = 0u64;
+    let mut max_barrier = 0u64;
+    let mut max_apply = 0u64;
+    let mut max_worker_total = 0u64;
+    let mut saw_ack = false;
+    for (worker, outcome, worker_wire_ms) in outcomes {
+        match outcome {
+            Ok(replies) => {
+                // The worker echoes a `WeightUpdateAck` before the terminating
+                // zero frame. Absence is fine for older workers.
+                let ack = replies.iter().rev().find_map(|frame| {
+                    let (kind, value) = decode(frame).ok()?;
+                    if kind == Kind::WeightUpdateAck {
+                        serde_json::from_value::<WeightUpdateAck>(value).ok()
+                    } else {
+                        None
+                    }
+                });
+                let ok = ack.as_ref().map(|item| item.ok).unwrap_or(true);
+                if let Some(ack) = &ack {
+                    saw_ack = true;
+                    max_pause = max_pause.max(ack.pause_ms);
+                    max_barrier = max_barrier.max(ack.barrier_ms);
+                    max_apply = max_apply.max(ack.apply_ms);
+                    max_worker_total = max_worker_total.max(ack.total_ms);
+                }
+                if ok {
+                    state.mark_success(&worker);
+                } else {
+                    let error = ack
+                        .as_ref()
+                        .and_then(|item| item.error.clone())
+                        .unwrap_or_else(|| "worker reported weight update failed".into());
+                    state.mark_failure(&worker, error.clone());
+                    failures.push(json!({"worker": worker, "error": error}));
+                }
+                results.push(json!({
+                    "worker": worker,
+                    "ok": ok,
+                    "wire_ms": worker_wire_ms,
+                    "pause_ms": ack.as_ref().map(|item| item.pause_ms),
+                    "barrier_ms": ack.as_ref().map(|item| item.barrier_ms),
+                    "apply_ms": ack.as_ref().map(|item| item.apply_ms),
+                    "total_ms": ack.as_ref().map(|item| item.total_ms),
+                }));
             }
-        })
-    });
-    let phases = if let Some(ack) = &ack {
-        let transfer_ms = wire_ms.saturating_sub(ack.apply_ms.saturating_add(ack.barrier_ms));
+            Err(error) => {
+                state.mark_failure(&worker, error.clone());
+                failures.push(json!({"worker": worker, "error": error}));
+                results.push(json!({"worker": worker, "ok": false, "error": error}));
+            }
+        }
+    }
+    let phases = if saw_ack {
+        let transfer_ms = wall_ms.saturating_sub(max_apply.saturating_add(max_barrier));
         state.metrics
             .weight_reload_pause_ms
-            .store(ack.pause_ms, Ordering::Relaxed);
+            .store(max_pause, Ordering::Relaxed);
         state.metrics
             .weight_reload_barrier_ms
-            .store(ack.barrier_ms, Ordering::Relaxed);
+            .store(max_barrier, Ordering::Relaxed);
         state.metrics
             .weight_reload_transfer_ms
             .store(transfer_ms, Ordering::Relaxed);
         state.metrics
             .weight_reload_apply_ms
-            .store(ack.apply_ms, Ordering::Relaxed);
+            .store(max_apply, Ordering::Relaxed);
         state.metrics
             .weight_reload_phase_samples
             .fetch_add(1, Ordering::Relaxed);
         json!({
             "route_ms": route_ms,
-            "pause_ms": ack.pause_ms,
-            "barrier_ms": ack.barrier_ms,
+            "pause_ms": max_pause,
+            "barrier_ms": max_barrier,
             "transfer_ms": transfer_ms,
-            "apply_ms": ack.apply_ms,
-            "worker_total_ms": ack.total_ms,
-            "wire_ms": wire_ms,
+            "apply_ms": max_apply,
+            "worker_total_ms": max_worker_total,
+            "wire_ms": wall_ms,
         })
     } else {
-        json!({"route_ms": route_ms, "wire_ms": wire_ms})
+        json!({"route_ms": route_ms, "wire_ms": wall_ms})
     };
-    match outcome {
-        Ok(_) => {
-            state.mark_success(&worker);
-            state.metrics.weight_reloads.fetch_add(1, Ordering::Relaxed);
-            Json(json!({"ok": true, "phases": phases})).into_response()
-        }
-        Err(e) => {
-            state.mark_failure(&worker, e.clone());
-            state.metrics.errors.fetch_add(1, Ordering::Relaxed);
-            bad_request(e)
-        }
+    if !failures.is_empty() {
+        state
+            .metrics
+            .errors
+            .fetch_add(failures.len() as u64, Ordering::Relaxed);
+        return (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({
+                "ok": false,
+                "error": format!("weight update failed on {} worker(s)", failures.len()),
+                "failures": failures,
+                "workers": results.len(),
+                "worker_results": results,
+            })),
+        )
+            .into_response();
     }
+    state.metrics.weight_reloads.fetch_add(1, Ordering::Relaxed);
+    Json(json!({
+        "ok": true,
+        "workers": results.len(),
+        "worker_results": results,
+        "phases": phases,
+    }))
+    .into_response()
 }
 
 /// Runtime worker registration. Authenticated: an untrusted client must not
@@ -1524,6 +1610,32 @@ mod tests {
         assert_eq!(snapshot["weight_reload_pause_ms"], 1);
         assert_eq!(snapshot["weight_reload_phase_samples"], 1);
         worker.abort();
+    }
+
+    #[tokio::test]
+    async fn weight_update_fans_out_to_every_worker() {
+        let (addr1, worker1, sent1) = weight_ack_worker().await;
+        let (addr2, worker2, sent2) = weight_ack_worker().await;
+        let state = AppState::new(vec![addr1, addr2]);
+        let response = update_weights(
+            State(state.clone()),
+            HeaderMap::new(),
+            Json(json!({"path": "/tmp/weights.mega"})),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = body_json(response).await;
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["workers"], 2);
+        assert_eq!(body["worker_results"].as_array().unwrap().len(), 2);
+        assert_eq!(body["phases"]["apply_ms"], 4);
+        let first = sent1.await.unwrap();
+        let second = sent2.await.unwrap();
+        assert_eq!(first["path"], "/tmp/weights.mega");
+        assert_eq!(second["path"], "/tmp/weights.mega");
+        assert_eq!(metrics_snapshot(&state)["weight_reloads"], 1);
+        worker1.abort();
+        worker2.abort();
     }
 
     #[tokio::test]

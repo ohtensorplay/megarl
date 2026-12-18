@@ -186,8 +186,8 @@ class RustGateway:
                 token=self.token,
             )
         finally:
-            # The worker unlinks after reading; clean up if the request failed
-            # before it could consume the shared-memory frame.
+            # Workers read the broadcast frame without unlinking; the client
+            # owns the segment lifetime and cleans it up after the response.
             try:
                 shm = SharedMemory(name=shm_name, create=False)
             except FileNotFoundError:
