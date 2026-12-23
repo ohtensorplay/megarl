@@ -408,6 +408,28 @@ class EmbeddedRollout:
             compute_digest=compute_digest,
         )
 
+    def update_weights_from_cuda_ipc(
+        self,
+        payload,
+        *,
+        compute_digest: bool = False,
+    ) -> dict:
+        """Open CUDA-IPC GPU handles and adopt weights in-place (zero CPU copy)."""
+        from .gpu_sync import CudaIpcPayload, open_cuda_ipc_tensors
+
+        ipc_payload = (
+            payload
+            if isinstance(payload, CudaIpcPayload)
+            else CudaIpcPayload.from_dict(payload)
+        )
+        tensors = open_cuda_ipc_tensors(ipc_payload)
+        return self.update_weights_from_tensors(
+            tensors,
+            expected_digest=ipc_payload.digest,
+            partial=ipc_payload.partial,
+            compute_digest=compute_digest,
+        )
+
     @property
     def weight_digest(self) -> str | None:
         """Current live parameter digest reported by the engine, if loaded."""

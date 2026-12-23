@@ -6,6 +6,15 @@ from .agent import (
     AgenticController,
     AsyncAgenticController,
 )
+from .gpu_sync import (
+    CudaIpcHandle,
+    CudaIpcPayload,
+    CudaIpcWeightSync,
+    NcclWeightSync,
+    broadcast_named_tensors,
+    export_cuda_ipc_handles,
+    open_cuda_ipc_tensors,
+)
 from .search import (
     benchmark_sync_candidate,
     build_locked_tensor_weight_sync,
