@@ -19,7 +19,7 @@
 
 use std::collections::HashMap;
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum InversionError {
     LengthMismatch { theta: usize, m: usize, v: usize },
     InvalidStep(u64),
@@ -28,7 +28,7 @@ pub enum InversionError {
     InvalidBeta { beta1: f64, beta2: f64 },
     InvalidEps(f64),
     NonPositiveDecayFactor(f64),
-    UnsupportedDtype(&'static str),
+    UnsupportedDtype(String),
 }
 
 impl std::fmt::Display for InversionError {
@@ -187,9 +187,7 @@ impl StorageDtype {
         match name.trim().to_ascii_lowercase().replace('_', "").as_str() {
             "float32" | "f32" => Ok(StorageDtype::Float32),
             "bfloat16" | "bf16" => Ok(StorageDtype::BFloat16),
-            other => Err(InversionError::UnsupportedDtype(Box::leak(
-                other.to_string().into_boxed_str(),
-            ))),
+            other => Err(InversionError::UnsupportedDtype(other.to_string())),
         }
     }
 
@@ -236,7 +234,7 @@ pub fn cast_f32_to_bytes(values: &[f32], dtype: StorageDtype) -> Vec<u8> {
 pub fn bytes_to_f32(data: &[u8], dtype: StorageDtype) -> Result<Vec<f32>, InversionError> {
     let size = dtype.itemsize();
     if data.len() % size != 0 {
-        return Err(InversionError::UnsupportedDtype("misaligned byte payload"));
+        return Err(InversionError::UnsupportedDtype("misaligned byte payload".to_string()));
     }
     Ok(match dtype {
         StorageDtype::Float32 => data

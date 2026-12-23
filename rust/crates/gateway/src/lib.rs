@@ -768,7 +768,6 @@ pub async fn generate(
         Err(e) => return bad_request(format!("frame: {e}")),
     };
     let session = payload.get("session_id").and_then(Value::as_u64);
-    state.metrics.in_flight.fetch_add(1, Ordering::Relaxed);
     // Model-aware routing: when a model is named, new traffic is constrained to
     // workers holding its active version. In-flight requests already captured
     // their worker and are unaffected by a later commit.
@@ -787,6 +786,7 @@ pub async fn generate(
                 .into_response();
         }
     };
+    state.metrics.in_flight.fetch_add(1, Ordering::Relaxed);
     let mut outcome = forward(&used, frame.clone(), state.worker_timeout, state.max_frame_bytes).await;
     if let Err(error) = &outcome {
         state.mark_failure(&used, error.clone());

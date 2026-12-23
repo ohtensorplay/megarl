@@ -97,6 +97,7 @@ class ControllerConfig:
     """Train with DPO preference pairs (best/worst of each reward group)."""
     temperature: float = 1.0
     top_p: float = 1.0
+    max_new_tokens: int = 64
     checkpoint_every: int = 0
     """0 disables checkpointing; otherwise save every N completed versions."""
 
@@ -243,7 +244,7 @@ class Controller:
                 request_id=prompt.request_id,
                 policy_version=self.version,
                 prompt_token_ids=prompt.token_ids,
-                max_new_tokens=64,  # the rollout adapter caps this with its own config
+                max_new_tokens=self.config.max_new_tokens,
                 n=self.config.group_size,
                 sampling=sampling,
                 session_id=None,

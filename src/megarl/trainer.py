@@ -705,6 +705,8 @@ def _slice_batch(batch: RLBatch, start: int, stop: int) -> RLBatch:
         max_len=batch.max_len,
         sampling_logprobs=batch.sampling_logprobs[start:stop],
         routed_experts=batch.routed_experts[start:stop],
+        modality_mask=batch.modality_mask[start:stop],
+        media_attachments=batch.media_attachments[start:stop],
     )
 
 

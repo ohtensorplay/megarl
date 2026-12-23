@@ -103,6 +103,7 @@ class AsyncController:
             else None
         )
         self._tasks: set[asyncio.Task] = set()
+        self._in_flight_prompts: dict[int, list[int]] = {}
         self._paused: PauseMode | None = None
 
         # Deferred-admission waiter queue. `waiters` are still waiting for a
@@ -131,6 +132,7 @@ class AsyncController:
             # An aborted in-flight batch must not be replayed after resume.
             self.waiters.clear()
             self._ready.clear()
+            self._in_flight_prompts.clear()
 
     def resume(self) -> None:
         self._paused = None
@@ -186,6 +188,7 @@ class AsyncController:
         # Deferred work belongs to the old run; resume starts from the cursor.
         self.waiters.clear()
         self._ready.clear()
+        self._in_flight_prompts.clear()
         set_version = getattr(self.trainer, "set_version", None)
         if set_version is not None:
             set_version(self.version)
@@ -235,7 +238,7 @@ class AsyncController:
             request_id=prompt.request_id,
             policy_version=self.version,
             prompt_token_ids=prompt.token_ids,
-            max_new_tokens=64,
+            max_new_tokens=self.config.max_new_tokens,
             n=self.config.group_size,
             sampling=SamplingParams(
                 self.config.temperature, self.config.top_p, 0, None, True, 0
@@ -269,6 +272,7 @@ class AsyncController:
                 await asyncio.sleep(0)  # yield so in-flight work can progress
             return None
         for prompt in admitted:
+            self._in_flight_prompts[prompt.request_id] = list(prompt.token_ids)
             task = asyncio.create_task(self._one(prompt))
             self._tasks.add(task)
             task.add_done_callback(self._tasks.discard)
@@ -300,16 +304,15 @@ class AsyncController:
         samples: list[RLSample] = []
         rewards: list[list[float]] = []
         group_samples: list[list[RLSample]] = []
-        prompt_by_id = {p.request_id: p.token_ids for p in admitted}
         for rid, group in by_request.items():
+            prompt = self._in_flight_prompts.pop(rid, None)
             if not has_signal(group):
                 continue
+            if prompt is None:
+                continue  # unknown / already-consumed prompt
             rewards.append([float(r.reward) for r in group])
             members: list[RLSample] = []
             for record in group:
-                prompt = prompt_by_id.get(rid)
-                if prompt is None:
-                    continue  # completed from an earlier step; already consumed
                 member = self.sample_builder(record, prompt)
                 members.append(member)
                 samples.append(member)
