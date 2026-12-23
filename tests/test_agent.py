@@ -26,7 +26,19 @@ from megarl.contracts import AgentTrajectory, RolloutRequest, TrajectoryRecord
 from megarl.controller import ControllerConfig, Prompt
 from megarl.env import ToolRegistryEnv
 from megarl.observability import Telemetry
-from megarl.tools import CALCULATOR_TOOL, ToolRegistry
+from megarl.tools import Tool, ToolRegistry
+
+CALCULATOR_TOOL = Tool(
+    name="calculator",
+    description="Test arithmetic tool.",
+    parameters={
+        "type": "object",
+        "required": ["expr"],
+        "properties": {"expr": {"type": "string", "minLength": 1}},
+        "additionalProperties": False,
+    },
+    handler=lambda args: str(float(eval(args["expr"], {"__builtins__": {}}, {}))),
+)
 from megarl.trainer import TensorPlayTrainer, TrainerConfig
 
 

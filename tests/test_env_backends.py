@@ -25,7 +25,6 @@ from megarl.agent import (
     AgentLoop,
     AgentRollout,
     ByteTokenizer,
-    deduplicate_shared_prefix_masks,
 )
 from megarl.contracts import RolloutRequest, TrajectoryRecord
 from megarl.controller import Prompt
@@ -44,7 +43,19 @@ from megarl.env import (
 )
 from megarl.observability import Telemetry
 from megarl.reward import BenchmarkReward, CodeRuleReward
-from megarl.tools import CALCULATOR_TOOL, ToolRegistry
+from megarl.tools import Tool, ToolRegistry
+
+CALCULATOR_TOOL = Tool(
+    name="calculator",
+    description="Test arithmetic tool.",
+    parameters={
+        "type": "object",
+        "required": ["expr"],
+        "properties": {"expr": {"type": "string", "minLength": 1}},
+        "additionalProperties": False,
+    },
+    handler=lambda args: str(float(eval(args["expr"], {"__builtins__": {}}, {}))),
+)
 
 
 class ScriptedRollout:
@@ -642,23 +653,3 @@ def test_tool_selection_and_env_factory_isolation():
     assert len(records) == 2
     assert set(created) == {"ep-1", "ep-2"}
     assert set(closed) == {"ep-1", "ep-2"}
-
-
-def test_deduplicate_shared_prefix_masks_once_only():
-    reg = ToolRegistry([CALCULATOR_TOOL])
-    shared_turn = '{"tool_calls":[{"id":"c1","name":"calculator","arguments":{"expr":"2+2"}}]}'
-    env = ToolRegistryEnv(reg)
-    loop_a = AgentLoop(ScriptedRollout([shared_turn, "branch_a"]), ByteTokenizer(), env=env)
-    loop_b = AgentLoop(ScriptedRollout([shared_turn, "branch_b"]), ByteTokenizer(), env=env)
-
-    traj_a = loop_a.run(Prompt(1, list(b"prompt:")))
-    traj_b = loop_b.run(Prompt(1, list(b"prompt:")))
-    dedup_a, dedup_b = deduplicate_shared_prefix_masks([traj_a, traj_b])
-
-    # First sibling keeps loss_mask=1 on both assistant turns.
-    assert dedup_a.loss_mask == traj_a.loss_mask
-    # Second sibling masks out the shared turn 0 assistant tokens, keeps turn 1.
-    t0_b = [m for r, t, m in zip(dedup_b.token_roles, dedup_b.turn_ids, dedup_b.loss_mask) if r == 1 and t == 0]
-    t1_b = [m for r, t, m in zip(dedup_b.token_roles, dedup_b.turn_ids, dedup_b.loss_mask) if r == 1 and t == 1]
-    assert t0_b and all(m == 0 for m in t0_b)
-    assert t1_b and all(m == 1 for m in t1_b)

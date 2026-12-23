@@ -20,7 +20,9 @@ telemetry-only counter.
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 import dataclasses
+import inspect
 from pathlib import Path
 from typing import Any, Callable
 
@@ -34,15 +36,21 @@ from .advantages import gae_advantages, token_rewards
 from .batching import RLBatch
 from .dpo import DPO_LOSS_TYPES, dpo_loss, sequence_logps
 from .kl import KL_ESTIMATORS, approx_kl
-from .losses import LOSS_TYPES, TensorBatch, policy_loss
+from .losses import LOSS_REGISTRY, TensorBatch, is_row_normalized, policy_loss
 from .stateless_adam import StatelessAdam
 
-# Losses normalized per sequence/row; a microbatch is weighted by row count.
-# Every other objective is a token mean, so weighting by fresh-token share makes
-# accumulation reproduce one full-batch step exactly. That is mathematically
-# identical to DAPO/CISPO/VESPO's explicit global-token denominator, but keeps
-# per-microbatch gradients, memory and diagnostics correct.
-_ROW_LOSSES = ("grpo", "sapo", "luspo", "dr_grpo", "diffu_grpo", "wd1")
+
+def _policy_accepts_routed_experts(policy: Any) -> bool:
+    """Return True if ``policy.forward`` accepts a ``routed_experts`` keyword."""
+    fn = getattr(policy, "forward", policy)
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    for param in sig.parameters.values():
+        if param.kind == inspect.Parameter.VAR_KEYWORD or param.name == "routed_experts":
+            return True
+    return False
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -59,11 +67,9 @@ class TrainerConfig(CoreTrainerConfig):
     # Algorithm selection. One implementation per algorithm lives in losses.py;
     # the trainer only supplies data and normalizers.
     loss_type: str = "grpo"
-    """grpo | bnpo | dr_grpo | dapo | ppo | cispo | sapo | luspo | vespo |
-    diffu_grpo | wd1 | reverse_kl | opd."""
-    reduction: str | None = None
-    """Legacy alias: seq_mean->grpo, token_mean->bnpo, global_token_mean->dapo.
-    When set it overrides ``loss_type``."""
+    """Any registered loss in ``megarl.losses.LOSS_REGISTRY`` (grpo | bnpo |
+    dr_grpo | dapo | ppo | cispo | sapo | luspo | vespo | diffu_grpo | wd1 |
+    reverse_kl | opd, or custom ``@register_loss`` plugins)."""
     epsilon_low: float = 0.2
     epsilon_high: float | None = None
     """DAPO clip-higher upper bound; defaults to ``epsilon_low`` (5.0 for cispo)."""
@@ -83,9 +89,6 @@ class TrainerConfig(CoreTrainerConfig):
     """DeepSeek-V3.2 off-policy sequence mask threshold (delta)."""
     wd1_temperature: float = 1.0
     """ψ in wd1's w+/w- weights; used only by ``loss_type='wd1'``."""
-    clip_ratio: float = 0.2
-    clip_ratio_high: float | None = None
-    """Deprecated aliases for ``epsilon_low`` / ``epsilon_high``."""
     kl_coef: float = 0.0
     """Reward-penalty KL to the reference model (or behavior policy by default)."""
     kl_type: str = "k3"
@@ -185,16 +188,7 @@ class TensorPlayTrainer(BaseTrainer):
         cfg = config or TrainerConfig()
         if cfg.gradient_accumulation_steps < 1:
             raise ValueError("gradient_accumulation_steps must be >= 1")
-        if cfg.reduction is not None:
-            legacy = {
-                "seq_mean": "grpo",
-                "token_mean": "bnpo",
-                "global_token_mean": "dapo",
-            }
-            if cfg.reduction not in legacy:
-                raise ValueError(f"unknown reduction: {cfg.reduction}")
-            object.__setattr__(cfg, "loss_type", legacy[cfg.reduction])
-        if cfg.loss_type not in LOSS_TYPES:
+        if cfg.loss_type not in LOSS_REGISTRY:
             raise ValueError(f"unknown loss_type: {cfg.loss_type}")
         if cfg.importance_sampling_level not in ("token", "sequence"):
             raise ValueError("importance_sampling_level must be token or sequence")
@@ -251,6 +245,23 @@ class TensorPlayTrainer(BaseTrainer):
                     weight_decay=cfg.weight_decay,
                 )
 
+        # R3 MoE Router Replay: when policy.forward accepts ``routed_experts``
+        # and no custom forward_fn / compile_policy was set, forward the
+        # rollout-recorded expert ids automatically (zero cost for dense models).
+        if (
+            forward_fn is None
+            and not cfg.compile_policy
+            and _policy_accepts_routed_experts(policy)
+        ):
+            def _replay_forward(model: Any, tensors: TensorBatch) -> Any:
+                if tensors.routed_experts is not None:
+                    return model(
+                        tensors.input_ids, routed_experts=tensors.routed_experts
+                    )
+                return model(tensors.input_ids)
+
+            forward_fn = _replay_forward
+
         # BaseTrainer owns seeding, device/AMP setup, optimizer/scheduler state,
         # FSDP/compile and checkpoint publication.
         super().__init__(
@@ -300,13 +311,13 @@ class TensorPlayTrainer(BaseTrainer):
           those shares reproduces the global-token denominator exactly while
           keeping each microbatch's graph private.
         """
-        if self.config.loss_type in _ROW_LOSSES:
+        if is_row_normalized(self.config.loss_type):
             return int(batch.size)
         return self._fresh_token_count(batch)
 
     def _keep_tokens_tensors(self, tensors) -> int:
         """Tensor-path counterpart of :meth:`_keep_tokens` (data-plane batches)."""
-        if self.config.loss_type in _ROW_LOSSES:
+        if is_row_normalized(self.config.loss_type):
             return int(tensors.input_ids.shape[0])
         versions = getattr(tensors, "versions", None)
         keep = tensors.loss_mask
@@ -416,10 +427,10 @@ class TensorPlayTrainer(BaseTrainer):
 
     def _loss_kwargs(self, *, clip_ratio: float, kl_coef: float) -> dict[str, Any]:
         cfg = self.config
-        low = cfg.epsilon_low if cfg.epsilon_low != 0.2 else (
-            cfg.clip_ratio if cfg.clip_ratio != 0.2 else clip_ratio
+        low = cfg.epsilon_low if cfg.epsilon_low != 0.2 else clip_ratio
+        high = cfg.epsilon_high if cfg.epsilon_high is not None else (
+            None if cfg.loss_type == "cispo" else low
         )
-        high = cfg.epsilon_high or cfg.clip_ratio_high or clip_ratio
         coef = self.adaptive_kl.coef if self.adaptive_kl else (kl_coef or cfg.kl_coef)
         return {
             "loss_type": cfg.loss_type,
@@ -585,7 +596,7 @@ class TensorPlayTrainer(BaseTrainer):
                 label_smoothing=cfg.dpo_label_smoothing,
             )
             weight = (stop - start) / rows
-            accumulation_cm = self._no_sync() if index < len(spans) - 1 else _nullcontext()
+            accumulation_cm = self._no_sync() if index < len(spans) - 1 else nullcontext()
             with accumulation_cm:
                 scaled = loss * weight
                 (self.scaler.scale(scaled) if self._scaler_enabled else scaled).backward()
@@ -681,14 +692,6 @@ class TensorPlayTrainer(BaseTrainer):
         }
 
 
-class _nullcontext:
-    def __enter__(self):
-        return None
-
-    def __exit__(self, *exc):
-        return False
-
-
 def _slice_batch(batch: RLBatch, start: int, stop: int) -> RLBatch:
     return RLBatch(
         input_ids=batch.input_ids[start:stop],
@@ -701,6 +704,7 @@ def _slice_batch(batch: RLBatch, start: int, stop: int) -> RLBatch:
         cu_seqlens=[0] + [n - batch.cu_seqlens[start] for n in batch.cu_seqlens[start + 1 : stop + 1]],
         max_len=batch.max_len,
         sampling_logprobs=batch.sampling_logprobs[start:stop],
+        routed_experts=batch.routed_experts[start:stop],
     )
 
 

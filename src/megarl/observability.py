@@ -102,6 +102,22 @@ def _record_event(registry: MetricRegistry, event: str, fields: dict[str, Any]) 
             )
     elif event.startswith("tool_"):
         registry.counter("tool_events", event=_metric_name(event))
+    elif event == "search_trial":
+        status = "admitted" if fields.get("passed") else "rejected"
+        registry.counter(
+            "search_trials",
+            1,
+            target_kind=_metric_name(fields.get("target_kind", "rl_sync_pipeline")),
+            status=status,
+        )
+        if "speedup" in fields and fields["speedup"] is not None:
+            registry.gauge("search_last_speedup", _as_float(fields["speedup"]))
+    elif event == "evidence_lock_loaded":
+        registry.counter("evidence_lock_loaded")
+        registry.gauge("evidence_lock_verified", 1)
+    elif event == "evidence_lock_drift":
+        registry.counter("evidence_lock_drift")
+        registry.gauge("evidence_lock_verified", 0)
     else:
         registry.counter("other_events", event=_metric_name(event))
 

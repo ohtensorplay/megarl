@@ -140,11 +140,29 @@ def truncate_observation(text: str, max_chars: int, *, side: str = "right") -> s
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
+class MediaObservation:
+    """Interleaved visual/multimodal observation emitted by an environment turn.
+
+    Bulk pixels travel out of band via ``media_handle`` or content-addressed
+    cache keyed by ``content_hash``; only the visual placeholder ``token_ids``
+    and grid geometry enter ``TokenSessionTree`` with ``loss_mask=0``.
+    """
+
+    token_ids: tuple[int, ...]
+    grid_hw: tuple[int, int]
+    content_hash: str
+    media_handle: int | None = None
+    evicted: bool = False
+    screen_unchanged: bool = False
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
 class EnvResetResult:
     """Initial observation returned by :meth:`EnvBackend.reset`."""
 
     observation: str = ""
     info: dict[str, Any] = dataclasses.field(default_factory=dict)
+    media: tuple[MediaObservation, ...] = ()
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -158,6 +176,7 @@ class EnvStepResult:
     info: dict[str, Any] = dataclasses.field(default_factory=dict)
     tool_results: tuple[ToolResult, ...] = ()
     error: str = ""
+    media: tuple[MediaObservation, ...] = ()
 
 
 class EnvBackend(Protocol):

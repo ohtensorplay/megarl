@@ -215,7 +215,52 @@ def test_checkpoint_stores_optimizer_in_mega_and_resumes_exactly(tmp_path):
     )
 
 
-def test_legacy_reduction_alias_still_selects_loss_type():
-    trainer = TensorPlayTrainer(TinyPolicy(), TrainerConfig(reduction="global_token_mean"))
-    assert trainer.config.loss_type == "dapo"
-    assert math.isfinite(trainer.update(make_batch(), [1.0, -1.0])["train/loss"])
+def test_trainer_moe_router_replay_forwards_routed_experts_per_microbatch():
+    seen_shapes: list[tuple[int, ...]] = []
+
+    class ReplayMoEPolicy(tp.nn.Module):
+        def __init__(self, vocab: int = 8) -> None:
+            super().__init__()
+            self.emb = tp.nn.Embedding(vocab, 4)
+            self.head = tp.nn.Linear(4, vocab)
+
+        def forward(self, input_ids, *, routed_experts=None):
+            assert routed_experts is not None
+            seen_shapes.append(tuple(routed_experts.shape))
+            return self.head(self.emb(input_ids))
+
+    records = [
+        TrajectoryRecord(
+            1, 2, [3, 4], [-0.2, -0.3], [], [0, 0], 1.0, 0, None,
+            routed_experts=[[0, 2], [1, 3]],
+        ),
+        TrajectoryRecord(
+            2, 2, [5, 6], [-0.1, -0.2], [], [0, 0], 0.0, 0, None,
+            routed_experts=[[2, 3], [0, 1]],
+        ),
+    ]
+    batch = collate([from_trajectory(r, [1, 2]) for r in records])
+    trainer = TensorPlayTrainer(
+        ReplayMoEPolicy(),
+        TrainerConfig(loss_type="grpo", gradient_accumulation_steps=2),
+    )
+    metrics = trainer.update(batch, [1.0, -1.0])
+    assert math.isfinite(metrics["train/loss"])
+    # Each microbatch (1 row x 4 tokens x top-2 experts) received sliced routed_experts.
+    assert seen_shapes == [(1, 4, 2), (1, 4, 2)]
+
+
+def test_trainer_accepts_custom_registered_loss():
+    from megarl.losses import LOSS_REGISTRY, LossContext, finalize_per_token_loss, register_loss
+
+    @register_loss("test_trainer_custom_loss", row_normalized=True)
+    def _custom(ctx: LossContext):
+        return finalize_per_token_loss(ctx, -ctx.adv * ctx.new_logprobs, reduction="seq_mean"), {}
+
+    try:
+        trainer = TensorPlayTrainer(
+            TinyPolicy(), TrainerConfig(loss_type="test_trainer_custom_loss")
+        )
+        assert math.isfinite(trainer.update(make_batch(), [1.0, -1.0])["train/loss"])
+    finally:
+        LOSS_REGISTRY.pop("test_trainer_custom_loss", None)

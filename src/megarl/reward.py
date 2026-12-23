@@ -21,11 +21,6 @@ class RewardFn(Protocol):
     def __call__(self, record: TrajectoryRecord) -> float: ...
 
 
-def extract_last_number(text: str) -> str | None:
-    """Legacy helper; answer extraction now lives in the Rust verifier."""
-    return _native.extract_answer(text) or None
-
-
 class MathRuleReward:
     """Verifiable math reward backed by the Rust symbolic/numeric verifier.
 

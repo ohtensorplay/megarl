@@ -11,7 +11,12 @@ from __future__ import annotations
 import dataclasses
 from typing import Sequence
 
-from .contracts import AgentTrajectory, MultimodalTrajectory, TrajectoryRecord
+from .contracts import (
+    AgentMediaAttachment,
+    AgentTrajectory,
+    MultimodalTrajectory,
+    TrajectoryRecord,
+)
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -23,10 +28,16 @@ class RLSample:
     reward: float
     # Sampling-engine logprobs (vLLM); empty when no mismatch info is available.
     sampling_logprobs: list[float] = dataclasses.field(default_factory=list, kw_only=True)
+    # Optional MoE router expert ids aligned with the response span.
+    routed_experts: list[list[int]] = dataclasses.field(default_factory=list, kw_only=True)
     # Optional token-level mask over the response span. When present it replaces
     # the default all-ones mask: agentic RL uses it to exclude tool observations
     # from the policy gradient while keeping them in the model's context.
     loss_mask: list[int] | None = dataclasses.field(default=None, kw_only=True)
+    # Optional interleaved visual/media spans (e.g., CUA desktop screenshots).
+    media_attachments: list[AgentMediaAttachment] = dataclasses.field(
+        default_factory=list, kw_only=True
+    )
 
     @property
     def response_len(self) -> int:
@@ -45,6 +56,8 @@ class RLSample:
             raise ValueError("versions must align with response tokens")
         if self.sampling_logprobs and len(self.sampling_logprobs) != self.response_len:
             raise ValueError("sampling_logprobs must align with response tokens")
+        if self.routed_experts and len(self.routed_experts) != self.response_len:
+            raise ValueError("routed_experts must align with response tokens")
         if self.loss_mask is not None:
             if len(self.loss_mask) != self.response_len:
                 raise ValueError("loss_mask must align with response tokens")
@@ -64,6 +77,11 @@ class RLBatch:
     cu_seqlens: list[int]
     max_len: int
     sampling_logprobs: list[list[float]] = dataclasses.field(default_factory=list, kw_only=True)
+    routed_experts: list[list[list[int]]] = dataclasses.field(default_factory=list, kw_only=True)
+    modality_mask: list[list[int]] = dataclasses.field(default_factory=list, kw_only=True)
+    media_attachments: list[list[AgentMediaAttachment]] = dataclasses.field(
+        default_factory=list, kw_only=True
+    )
 
     @property
     def token_count(self) -> int:
@@ -98,6 +116,7 @@ def from_trajectory(
         versions=list(record.policy_versions),
         reward=float(reward if reward is not None else record.reward),
         sampling_logprobs=list(record.sampling_logprobs),
+        routed_experts=[list(row) for row in record.routed_experts],
     )
     sample.validate()
     return sample
@@ -142,6 +161,10 @@ class AgentRecord:
         return self.trajectory.sampling_logprobs
 
     @property
+    def routed_experts(self) -> list[list[int]]:
+        return self.trajectory.routed_experts
+
+    @property
     def finish_reason(self) -> int:
         return self.trajectory.finish_reason
 
@@ -164,6 +187,10 @@ class AgentRecord:
     @property
     def step_rewards(self) -> list[float]:
         return self.trajectory.step_rewards
+
+    @property
+    def media_attachments(self) -> list[AgentMediaAttachment]:
+        return self.trajectory.media_attachments
 
 
 def from_agent_trajectory(
@@ -196,7 +223,9 @@ def from_agent_trajectory(
         versions=list(record.policy_versions),
         reward=float(reward if reward is not None else record.reward),
         sampling_logprobs=list(record.sampling_logprobs),
+        routed_experts=[list(row) for row in record.routed_experts],
         loss_mask=response_mask,
+        media_attachments=list(record.media_attachments),
     )
     sample.validate()
     return sample
@@ -227,7 +256,12 @@ def collate(samples: Sequence[RLSample]) -> RLBatch:
     old_logprobs: list[list[float]] = []
     versions: list[list[int]] = []
     sampling_logprobs: list[list[float]] = []
+    routed_experts: list[list[list[int]]] = []
+    modality_mask: list[list[int]] = []
+    media_attachments: list[list[AgentMediaAttachment]] = []
     has_sampling = any(sample.sampling_logprobs for sample in samples)
+    has_routed = any(sample.routed_experts for sample in samples)
+    has_media = any(sample.media_attachments for sample in samples)
     cu_seqlens = [0]
 
     for sample in samples:
@@ -251,6 +285,24 @@ def collate(samples: Sequence[RLSample]) -> RLBatch:
             sampling_logprobs.append(
                 [0.0] * sample.prompt_len + sample.sampling_logprobs + [0.0] * pad
             )
+        if has_routed:
+            experts = (
+                [list(row) for row in sample.routed_experts]
+                if sample.routed_experts
+                else [[] for _ in range(sample.response_len)]
+            )
+            routed_experts.append(
+                [[] for _ in range(sample.prompt_len)] + experts + [[] for _ in range(pad)]
+            )
+        if has_media:
+            mod_row = [0] * max_len
+            for att in sample.media_attachments:
+                if not att.evicted:
+                    end = min(sample.length, att.insert_at + att.num_tokens)
+                    for pos in range(att.insert_at, end):
+                        mod_row[pos] = 1
+            modality_mask.append(mod_row)
+            media_attachments.append(list(sample.media_attachments))
         cu_seqlens.append(cu_seqlens[-1] + sample.length)
 
     return RLBatch(
@@ -264,6 +316,9 @@ def collate(samples: Sequence[RLSample]) -> RLBatch:
         cu_seqlens=cu_seqlens,
         max_len=max_len,
         sampling_logprobs=sampling_logprobs,
+        routed_experts=routed_experts,
+        modality_mask=modality_mask,
+        media_attachments=media_attachments,
     )
 
 
@@ -424,6 +479,65 @@ def pack(
     """
     groups = _pack_groups(samples, max_tokens=max_tokens, alignment=alignment)
     return [collate([sample for _, sample in group]) for group in groups]
+
+
+def pack_balanced_with_order(
+    samples: Sequence[RLSample],
+    *,
+    dp_world_size: int,
+    max_tokens: int,
+    alignment: int = 1,
+) -> list[list[tuple[RLBatch, list[int]]]]:
+    """Sequence-length balanced packing across ``dp_world_size`` data-parallel ranks.
+
+    Uses Longest-Processing-Time-first (LPT) greedy min-load assignment so every
+    DP rank receives a balanced token load before per-rank FFD token-budget
+    packing, minimizing straggler padding across workers.
+    """
+    if dp_world_size < 1:
+        raise ValueError("dp_world_size must be >= 1")
+    if not samples:
+        return [[] for _ in range(dp_world_size)]
+    ordered = sorted(enumerate(samples), key=lambda pair: pair[1].length, reverse=True)
+    rank_loads = [0] * dp_world_size
+    rank_buckets: list[list[tuple[int, RLSample]]] = [[] for _ in range(dp_world_size)]
+    for idx, sample in ordered:
+        target = min(range(dp_world_size), key=lambda r: (rank_loads[r], len(rank_buckets[r]), r))
+        rank_buckets[target].append((idx, sample))
+        rank_loads[target] += sample.length
+    per_rank: list[list[tuple[RLBatch, list[int]]]] = []
+    for bucket in rank_buckets:
+        if not bucket:
+            per_rank.append([])
+            continue
+        groups = _pack_indexed(bucket, max_tokens=max_tokens, alignment=alignment)
+        per_rank.append(
+            [
+                (
+                    collate([sample for _, sample in group]),
+                    [orig_idx for orig_idx, _ in group],
+                )
+                for group in groups
+            ]
+        )
+    return per_rank
+
+
+def pack_balanced(
+    samples: Sequence[RLSample],
+    *,
+    dp_world_size: int,
+    max_tokens: int,
+    alignment: int = 1,
+) -> list[list[RLBatch]]:
+    """Sequence-length balanced packing across DP ranks (batches only)."""
+    ordered = pack_balanced_with_order(
+        samples,
+        dp_world_size=dp_world_size,
+        max_tokens=max_tokens,
+        alignment=alignment,
+    )
+    return [[batch for batch, _ in rank_batches] for rank_batches in ordered]
 
 
 def collate_preference_pairs(

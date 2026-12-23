@@ -1,10 +1,10 @@
 """Reward, zero-variance filtering and token-budget packing."""
 
+from megarl import megarl_rs as native
 from megarl.batching import collate, from_trajectory, pack
 from megarl.contracts import TrajectoryRecord
 from megarl.reward import (
     MathRuleReward,
-    extract_last_number,
     has_signal,
     score_group,
     zero_variance_fraction,
@@ -28,7 +28,7 @@ def record(rid: int, tokens, logps=None, reward=None, versions=None):
 
 
 def test_math_reward_uses_last_number():
-    assert extract_last_number("the answer is \\boxed{42}") == "42"
+    assert native.extract_answer("the answer is \\boxed{42}") == "42"
     reward = MathRuleReward({1: "42", 2: "7"}, render=lambda ids: "answer 42")
     assert reward(record(1, [1])) == 1.0
     assert reward(record(2, [2])) == 0.0

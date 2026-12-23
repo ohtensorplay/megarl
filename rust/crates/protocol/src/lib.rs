@@ -131,6 +131,9 @@ pub struct TrajectoryRecord {
     /// trainer's recomputed logprobs; empty disables IS correction.
     #[serde(default)]
     pub sampling_logprobs: Vec<f32>,
+    /// MoE router expert ids per sampled token (for off-policy replay stability).
+    #[serde(default)]
+    pub routed_experts: Vec<Vec<u32>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -173,6 +176,34 @@ pub struct AgentToolCall {
     pub elapsed_ms: u64,
 }
 
+/// Out-of-band multimodal observation (e.g. desktop/browser screenshot) attached
+/// to an interleaved turn of an `AgentTrajectory`.
+///
+/// Pixel tensors never enter the Rust control plane: only the visual token span
+/// `[insert_at, insert_at + num_tokens)`, patch grid `(grid_h, grid_w)`,
+/// content-addressed SHA-256 hash, optional out-of-band shm/object handle, and
+/// sliding-window `evicted` bit travel on the wire.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentMediaAttachment {
+    /// 0-based turn index associated with this visual observation.
+    pub turn: u32,
+    /// Starting token index inside `AgentTrajectory.token_ids` (0 when evicted).
+    pub insert_at: u32,
+    /// Number of visual placeholder tokens represented by this attachment.
+    pub num_tokens: u32,
+    /// Visual patch grid `(height, width)`.
+    pub grid_hw: (u32, u32),
+    /// Content-addressed digest for visual prefix caching & frame deduplication.
+    pub content_hash: String,
+    /// Optional out-of-band shared-memory / object-store media handle.
+    #[serde(default)]
+    pub media_handle: Option<u64>,
+    /// True when pixels were evicted from active context under a sliding window.
+    #[serde(default)]
+    pub evicted: bool,
+}
+
 /// Multi-turn agent trajectory.
 ///
 /// `token_ids` is the *full* flattened sequence (initial prompt + every
@@ -205,12 +236,23 @@ pub struct AgentTrajectory {
     /// Sampling-engine logprobs, response-aligned; empty disables IS correction.
     #[serde(default)]
     pub sampling_logprobs: Vec<f32>,
+    /// MoE router expert ids per response token (empty when dense / unused).
+    #[serde(default)]
+    pub routed_experts: Vec<Vec<u32>>,
     pub tool_calls: Vec<AgentToolCall>,
     /// Terminal reward for the whole episode.
     pub reward: Option<f32>,
     /// Per-turn rewards for credit assignment.
     #[serde(default)]
     pub step_rewards: Vec<f32>,
+    /// Optional Co-Fork / token-tree branch identifiers.
+    #[serde(default)]
+    pub branch_id: Option<u64>,
+    #[serde(default)]
+    pub parent_branch_id: Option<u64>,
+    /// Interleaved multimodal observation metadata (screenshots / visual spans).
+    #[serde(default)]
+    pub media_attachments: Vec<AgentMediaAttachment>,
     /// 0 = stop, 1 = max_turns, 2 = max_tokens, 3 = tool_error, 4 = timeout.
     pub finish_reason: u8,
     pub payload_handle: Option<u64>,
@@ -265,6 +307,9 @@ impl AgentTrajectory {
         if !self.sampling_logprobs.is_empty() {
             aligned("sampling_logprobs", self.sampling_logprobs.len())?;
         }
+        if !self.routed_experts.is_empty() {
+            aligned("routed_experts", self.routed_experts.len())?;
+        }
         for (i, (role, mask)) in self
             .token_roles
             .iter()
@@ -305,6 +350,51 @@ impl AgentTrajectory {
                     "tool call {} references turn {} with no tokens",
                     call.id, call.turn
                 )));
+            }
+        }
+        let mut prev_media_end: usize = 0;
+        for (idx, att) in self.media_attachments.iter().enumerate() {
+            if att.num_tokens == 0 {
+                return Err(ProtocolError::AgentInvariant(format!(
+                    "media_attachments[{idx}] has zero num_tokens"
+                )));
+            }
+            if att.grid_hw.0 == 0 || att.grid_hw.1 == 0 {
+                return Err(ProtocolError::AgentInvariant(format!(
+                    "media_attachments[{idx}] has invalid grid_hw {:?}",
+                    att.grid_hw
+                )));
+            }
+            if att.content_hash.is_empty() {
+                return Err(ProtocolError::AgentInvariant(format!(
+                    "media_attachments[{idx}] has empty content_hash"
+                )));
+            }
+            if !att.evicted {
+                let start = att.insert_at as usize;
+                let end = start.checked_add(att.num_tokens as usize).ok_or_else(|| {
+                    ProtocolError::AgentInvariant(format!(
+                        "media_attachments[{idx}] span overflow"
+                    ))
+                })?;
+                if end > n {
+                    return Err(ProtocolError::AgentInvariant(format!(
+                        "media_attachments[{idx}] span {start}..{end} exceeds token_ids length {n}"
+                    )));
+                }
+                if start < prev_media_end {
+                    return Err(ProtocolError::AgentInvariant(format!(
+                        "media_attachments[{idx}] overlaps or precedes previous span (start {start} < {prev_media_end})"
+                    )));
+                }
+                for pos in start..end {
+                    if self.loss_mask[pos] != 0 {
+                        return Err(ProtocolError::AgentInvariant(format!(
+                            "media_attachments[{idx}] visual token {pos} must not be trainable"
+                        )));
+                    }
+                }
+                prev_media_end = end;
             }
         }
         Ok(())
@@ -802,6 +892,7 @@ mod tests {
             turn_ids: vec![0, 0, 0, 1, 1, 1],
             loss_mask: vec![0, 0, 1, 0, 1, 1],
             sampling_logprobs: vec![],
+            routed_experts: vec![vec![1, 3], vec![], vec![2, 4], vec![0, 1]],
             tool_calls: vec![AgentToolCall {
                 id: "c1".to_string(),
                 name: "calculator".to_string(),
@@ -812,6 +903,9 @@ mod tests {
             }],
             reward: Some(1.0),
             step_rewards: vec![0.0, 1.0],
+            branch_id: Some(2),
+            parent_branch_id: Some(1),
+            media_attachments: vec![],
             finish_reason: 0,
             payload_handle: None,
         }
@@ -848,6 +942,48 @@ mod tests {
     }
 
     #[test]
+    fn agent_trajectory_rejects_misaligned_routed_experts() {
+        let mut traj = agent_trajectory();
+        traj.routed_experts.pop();
+        assert!(traj.check_invariants().is_err());
+        let json = serde_json::to_string(&traj).unwrap();
+        assert!(validate_payload(Kind::AgentTrajectory, &json).is_err());
+    }
+
+    #[test]
+    fn agent_trajectory_media_attachments_invariants() {
+        let mut traj = agent_trajectory();
+        traj.media_attachments = vec![
+            AgentMediaAttachment {
+                turn: 0,
+                insert_at: 0,
+                num_tokens: 2,
+                grid_hw: (1, 2),
+                content_hash: "sha256-frame-0".to_string(),
+                media_handle: Some(42),
+                evicted: false,
+            },
+            AgentMediaAttachment {
+                turn: 1,
+                insert_at: 3,
+                num_tokens: 1,
+                grid_hw: (1, 1),
+                content_hash: "sha256-frame-1".to_string(),
+                media_handle: Some(43),
+                evicted: false,
+            },
+        ];
+        traj.check_invariants().unwrap();
+        let frame = encode(Kind::AgentTrajectory, &traj).unwrap();
+        let (_, decoded) = decode_typed::<AgentTrajectory>(&frame).unwrap();
+        assert_eq!(decoded, traj);
+
+        // Visual token overlapping a trainable assistant token (index 2) must fail.
+        traj.media_attachments[1].insert_at = 2;
+        assert!(traj.check_invariants().is_err());
+    }
+
+    #[test]
     fn trajectory_keeps_per_token_versions() {
         let traj = TrajectoryRecord {
             request_id: 1,
@@ -860,6 +996,7 @@ mod tests {
             finish_reason: 0,
             payload_handle: None,
             sampling_logprobs: vec![-0.1, -0.2],
+            routed_experts: vec![vec![0, 2], vec![1, 3]],
         };
         let frame = encode(Kind::TrajectoryRecord, &traj).unwrap();
         let (_, decoded) = decode_typed::<TrajectoryRecord>(&frame).unwrap();

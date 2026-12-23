@@ -1536,6 +1536,7 @@ mod tests {
                 finish_reason: 0,
                 payload_handle: None,
                 sampling_logprobs: vec![],
+                routed_experts: vec![],
             };
             let frame = encode(Kind::TrajectoryRecord, &reply).unwrap();
             socket.write_all(&(frame.len() as u32).to_be_bytes()).await.unwrap();

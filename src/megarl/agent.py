@@ -48,24 +48,8 @@ from .env import (
 )
 from .observability import Telemetry
 from .rollout import RolloutError, RolloutService
+from .session import Finish, TokenSessionTree, _FINISH_CODES
 from .tools import ParsedToolCall, ToolError, ToolResult
-
-
-class Finish(str, enum.Enum):
-    STOP = "stop"
-    MAX_TURNS = "max_turns"
-    MAX_TOKENS = "max_tokens"
-    TOOL_ERROR = "tool_error"
-    TIMEOUT = "timeout"
-
-
-_FINISH_CODES = {
-    Finish.STOP: 0,
-    Finish.MAX_TURNS: 1,
-    Finish.MAX_TOKENS: 2,
-    Finish.TOOL_ERROR: 3,
-    Finish.TIMEOUT: 4,
-}
 
 
 class DriftKind(str, enum.Enum):
@@ -152,45 +136,6 @@ class AgentConfig:
             raise ValueError("tool_format must be auto, json or xml")
         if self.tool_response_truncate_side not in ("right", "left", "middle"):
             raise ValueError("tool_response_truncate_side must be right, left or middle")
-
-
-def deduplicate_shared_prefix_masks(
-    trajectories: Sequence[AgentTrajectory],
-) -> list[AgentTrajectory]:
-    """Ensure every assistant turn in a shared-prefix tree trains at most once.
-
-    Adapted from slime's ``MessageNode.response_trained`` invariant: when
-    multiple sibling trajectories fork from a common assistant turn prefix, the
-    first sibling retains ``loss_mask=1`` for that span and later siblings emit
-    it as ``loss_mask=0`` conditioning context.
-    """
-    seen_turns: set[tuple[tuple[int, ...], tuple[int, ...]]] = set()
-    output: list[AgentTrajectory] = []
-    for traj in trajectories:
-        mask = list(traj.loss_mask)
-        ids = traj.token_ids
-        roles = traj.token_roles
-        turn_ids = traj.turn_ids
-        n = len(ids)
-        i = 0
-        while i < n:
-            if roles[i] != 1:
-                i += 1
-                continue
-            turn_id = turn_ids[i]
-            j = i + 1
-            while j < n and roles[j] == 1 and turn_ids[j] == turn_id:
-                j += 1
-            if any(mask[k] == 1 for k in range(i, j)):
-                key = (tuple(ids[:i]), tuple(ids[i:j]))
-                if key in seen_turns:
-                    for k in range(i, j):
-                        mask[k] = 0
-                else:
-                    seen_turns.add(key)
-            i = j
-        output.append(dataclasses.replace(traj, loss_mask=mask))
-    return output
 
 
 def discounted_step_rewards(
@@ -298,35 +243,48 @@ class AgentLoop:
         generate_secs = 0.0
         env_secs = 0.0
 
-        # Full-sequence provenance arrays.
-        context = prompt_ids[:]
-        prompt_len = len(prompt_ids)
+        # Build initial prompt (optionally conditioned by env.reset observation & media).
+        initial_prompt = prompt_ids[:]
+        initial_media = ()
         if active_env is not None:
             env_t0 = time.monotonic()
             reset_res = active_env.reset(prompt_ids, request_id=rid)
             env_secs += time.monotonic() - env_t0
+            initial_media = reset_res.media
             if reset_res.observation:
                 init_ids = self.tokenizer.encode(reset_res.observation)
                 if init_ids:
-                    context.extend(init_ids)
-                    prompt_len = len(context)
-        roles = [0] * prompt_len
-        turns = [0] * prompt_len
-        train = [0] * prompt_len
-        # Response-aligned arrays: token_ids[prompt_len:] (includes tool tokens).
-        logps: list[float] = []
-        versions: list[int] = []
-        sampling: list[float] = []
-        tops: list[list[tuple[int, float]]] = []
-        has_sampling = False
-        has_top = False
+                    initial_prompt.extend(init_ids)
 
+        tree = TokenSessionTree(
+            initial_prompt,
+            request_id=rid,
+            session_id=rid if self.config.session_affinity else 0,
+            policy_version=version,
+            initial_media=initial_media,
+        )
+        node_id = tree.root_id
+        prompt_len = len(tree.node(tree.root_id).token_ids)
         records: list[TurnRecord] = []
-        calls_log: list[AgentToolCall] = []
-        env_step_rewards: list[float] = []
         finish = Finish.STOP
 
+        def _encode_observation(text_obs: str) -> list[int]:
+            obs_text = truncate_observation(
+                text_obs,
+                self.config.max_tool_result_chars,
+                side=self.config.tool_response_truncate_side,
+            )
+            obs_ids = self.tokenizer.encode(obs_text) if obs_text else []
+            if len(obs_ids) > self.config.max_tool_result_chars:
+                obs_ids = (
+                    obs_ids[-self.config.max_tool_result_chars :]
+                    if self.config.tool_response_truncate_side == "left"
+                    else obs_ids[: self.config.max_tool_result_chars]
+                )
+            return obs_ids
+
         for turn in range(self.config.max_turns):
+            context = tree.context_tokens(node_id)
             if len(context) - prompt_len >= self.config.max_total_tokens:
                 finish = Finish.MAX_TOKENS
                 break
@@ -338,52 +296,43 @@ class AgentLoop:
                 rendered = [
                     int(t) for t in self.prompt_provider(list(records), list(context))
                 ]
-                recon = reconcile_prefix(context, rendered, fork_threshold=self.config.fork_threshold)
+                recon = reconcile_prefix(
+                    context, rendered, fork_threshold=self.config.fork_threshold
+                )
                 if recon.kind is DriftKind.REALIGN and len(rendered) < len(context):
-                    # A shortened re-render cannot preserve response alignment.
                     recon = Reconciliation(DriftKind.FORK, recon.common_prefix)
                 if recon.kind is DriftKind.REALIGN:
-                    for i in range(recon.common_prefix, len(context)):
-                        if roles[i] == 1:
-                            train[i] = 0
-                    # Use the re-rendered tokens (sampled logprobs stay attached
-                    # to their positions but those positions are no longer
-                    # trainable, so no stale action is trained on).
-                    context[:] = rendered[: len(context)]
+                    drifted = tree.realign(node_id, rendered, recon.common_prefix)
                     self._emit(
                         "agent_realign",
                         request_id=rid,
                         turn=turn,
-                        drifted_tokens=len(context) - recon.common_prefix,
+                        drifted_tokens=drifted,
                     )
+                    extra = rendered[len(context) :]
                 elif recon.kind is DriftKind.FORK:
                     keep = max(recon.common_prefix, 0)
-                    context, roles, turns, train = (
-                        context[:keep],
-                        roles[:keep],
-                        turns[:keep],
-                        train[:keep],
+                    base = rendered[:keep] if keep > 0 else rendered
+                    tree = TokenSessionTree(
+                        base,
+                        request_id=rid,
+                        session_id=rid if self.config.session_affinity else 0,
+                        policy_version=version,
                     )
-                    prompt_len = keep
-                    logps, versions, sampling, tops = [], [], [], []
-                    has_sampling = has_top = False
+                    node_id = tree.root_id
+                    prompt_len = len(base)
                     self._emit(
                         "agent_fork",
                         request_id=rid,
                         turn=turn,
                         common_prefix=keep,
                     )
-                extra = rendered[len(context) :]
-                context.extend(extra)
-                roles.extend([0] * len(extra))
-                turns.extend([turn] * len(extra))
-                train.extend([0] * len(extra))
-                logps.extend([0.0] * len(extra))
-                versions.extend([0] * len(extra))
-                if has_sampling:
-                    sampling.extend([0.0] * len(extra))
-                if has_top:
-                    tops.extend([[] for _ in extra])
+                    extra = rendered[len(base) :]
+                else:
+                    extra = rendered[len(context) :]
+                if extra:
+                    node_id = tree.append_prompt(node_id, extra, turn_id=turn).node_id
+                context = tree.context_tokens(node_id)
 
             remaining = self.config.max_total_tokens - (len(context) - prompt_len)
             max_new = min(self.config.max_new_tokens_per_turn, remaining)
@@ -411,37 +360,10 @@ class AgentLoop:
             if not output:
                 finish = Finish.STOP
                 break
-            if len(record.logprobs) != len(output):
-                raise RolloutError(
-                    f"agent turn {turn}: logprobs/tokens misaligned "
-                    f"({len(record.logprobs)} vs {len(output)})"
-                )
-            if len(record.policy_versions) != len(output):
-                raise RolloutError(
-                    f"agent turn {turn}: versions/tokens misaligned"
-                )
 
-            prompt_at_turn = len(context)
-            context.extend(output)
-            roles.extend([1] * len(output))
-            turns.extend([turn] * len(output))
-            train.extend([1] * len(output))
-            logps.extend(float(v) for v in record.logprobs)
-            versions.extend(int(v) for v in record.policy_versions)
-            if record.sampling_logprobs:
-                has_sampling = True
-                if len(record.sampling_logprobs) != len(output):
-                    raise RolloutError("sampling_logprobs/tokens misaligned")
-                sampling.extend(float(v) for v in record.sampling_logprobs)
-            elif has_sampling:
-                sampling.extend([0.0] * len(output))
-            if record.top_logprobs:
-                has_top = True
-                tops.extend(
-                    [[(int(t), float(p)) for t, p in row] for row in record.top_logprobs]
-                )
-            elif has_top:
-                tops.extend([[] for _ in output])
+            prompt_at_turn = list(context)
+            asst_node = tree.append_assistant(node_id, record)
+            node_id = asst_node.node_id
 
             text = self.tokenizer.decode(output)
             try:
@@ -456,8 +378,8 @@ class AgentLoop:
             ]
             records.append(
                 TurnRecord(
-                    turn=turn,
-                    prompt_ids=context[:prompt_at_turn],
+                    turn=asst_node.turn_id,
+                    prompt_ids=prompt_at_turn,
                     output_ids=output,
                     output_logprobs=list(record.logprobs),
                     output_versions=list(record.policy_versions),
@@ -493,30 +415,9 @@ class AgentLoop:
                     results = [
                         ToolResult(call.id, call.name, False, "", err, 0) for call in parsed
                     ]
-                    observation = self.observation_renderer(parsed, results)
-                    obs_text = truncate_observation(
-                        observation,
-                        self.config.max_tool_result_chars,
-                        side=self.config.tool_response_truncate_side,
-                    )
-                    obs_ids = self.tokenizer.encode(obs_text)
-                    if len(obs_ids) > self.config.max_tool_result_chars:
-                        obs_ids = (
-                            obs_ids[-self.config.max_tool_result_chars :]
-                            if self.config.tool_response_truncate_side == "left"
-                            else obs_ids[: self.config.max_tool_result_chars]
-                        )
+                    obs_ids = _encode_observation(self.observation_renderer(parsed, results))
                     if obs_ids:
-                        context.extend(obs_ids)
-                        roles.extend([2] * len(obs_ids))
-                        turns.extend([turn + 1] * len(obs_ids))
-                        train.extend([0] * len(obs_ids))
-                        logps.extend([0.0] * len(obs_ids))
-                        versions.extend([0] * len(obs_ids))
-                        if has_sampling:
-                            sampling.extend([0.0] * len(obs_ids))
-                        if has_top:
-                            tops.extend([[] for _ in obs_ids])
+                        node_id = tree.append_observation(node_id, obs_ids).node_id
                     continue
             if active_env is None:
                 self._emit("agent_tool_error", request_id=rid, turn=turn, error="no tool registry")
@@ -531,6 +432,8 @@ class AgentLoop:
                 step_done = False
                 step_truncated = False
                 step_error = ""
+                step_reward = None
+                step_media = ()
             else:
                 env_t0 = time.monotonic()
                 step_result = active_env.step(text, parsed_calls=parsed, turn=turn)
@@ -540,8 +443,8 @@ class AgentLoop:
                 step_done = bool(step_result.done)
                 step_truncated = bool(step_result.truncated)
                 step_error = step_result.error
-                if step_result.reward is not None:
-                    env_step_rewards.append(float(step_result.reward))
+                step_reward = step_result.reward
+                step_media = step_result.media
                 if step_error:
                     self._emit(
                         "agent_tool_error", request_id=rid, turn=turn, error=step_error
@@ -549,40 +452,27 @@ class AgentLoop:
                     if self.config.strict or not observation:
                         finish = Finish.TOOL_ERROR
                         break
-            for call, result in zip(parsed, results):
-                calls_log.append(
-                    AgentToolCall(
-                        id=call.id,
-                        name=call.name,
-                        arguments_json=call.arguments_json,
-                        turn=turn,
-                        ok=bool(result.ok),
-                        elapsed_ms=int(result.elapsed_ms),
-                    )
+
+            turn_calls = [
+                AgentToolCall(
+                    id=call.id,
+                    name=call.name,
+                    arguments_json=call.arguments_json,
+                    turn=asst_node.turn_id,
+                    ok=bool(result.ok),
+                    elapsed_ms=int(result.elapsed_ms),
                 )
-            obs_text = truncate_observation(
-                observation,
-                self.config.max_tool_result_chars,
-                side=self.config.tool_response_truncate_side,
-            )
-            obs_ids = self.tokenizer.encode(obs_text) if obs_text else []
-            if len(obs_ids) > self.config.max_tool_result_chars:
-                obs_ids = (
-                    obs_ids[-self.config.max_tool_result_chars :]
-                    if self.config.tool_response_truncate_side == "left"
-                    else obs_ids[: self.config.max_tool_result_chars]
-                )
-            if obs_ids:
-                context.extend(obs_ids)
-                roles.extend([2] * len(obs_ids))
-                turns.extend([turn + 1] * len(obs_ids))
-                train.extend([0] * len(obs_ids))
-                logps.extend([0.0] * len(obs_ids))
-                versions.extend([0] * len(obs_ids))
-                if has_sampling:
-                    sampling.extend([0.0] * len(obs_ids))
-                if has_top:
-                    tops.extend([[] for _ in obs_ids])
+                for call, result in zip(parsed, results)
+            ]
+            obs_ids = _encode_observation(observation)
+            if obs_ids or step_media or step_reward is not None or turn_calls:
+                node_id = tree.append_observation(
+                    node_id,
+                    obs_ids,
+                    reward=step_reward,
+                    tool_calls=turn_calls,
+                    media=step_media,
+                ).node_id
             self._emit(
                 "agent_observations",
                 request_id=rid,
@@ -599,24 +489,13 @@ class AgentLoop:
         else:
             finish = Finish.MAX_TURNS
 
-        trajectory = AgentTrajectory(
-            request_id=rid,
-            policy_version=version,
-            prompt_len=prompt_len,
-            token_ids=context,
-            logprobs=logps,
-            top_logprobs=tops if has_top else [],
-            policy_versions=versions,
-            token_roles=roles,
-            turn_ids=turns,
-            loss_mask=train,
-            reward=None,
-            finish_reason=_FINISH_CODES[finish],
-            payload_handle=None,
-            sampling_logprobs=sampling if has_sampling else [],
-            tool_calls=calls_log,
-            step_rewards=[],
-        )
+        trajectory = tree.linearize(
+            [node_id],
+            once_only=False,
+            finish_reasons={node_id: _FINISH_CODES[finish]},
+            validate=False,
+        )[0]
+        trajectory = dataclasses.replace(trajectory, branch_id=None, parent_branch_id=None)
         if reward_fn is not None:
             reward = reward_fn(trajectory)
             if isinstance(reward, (list, tuple)):
@@ -630,12 +509,6 @@ class AgentLoop:
             trajectory = dataclasses.replace(
                 trajectory, reward=terminal, step_rewards=steps
             )
-        elif env_step_rewards:
-            trajectory = dataclasses.replace(
-                trajectory,
-                reward=float(sum(env_step_rewards)),
-                step_rewards=list(env_step_rewards),
-            )
         if self.validate:
             contracts.validate(trajectory)  # Rust-side invariant check
         self._emit(
@@ -643,8 +516,8 @@ class AgentLoop:
             request_id=rid,
             finish=finish.value,
             turns=len(records),
-            trainable_tokens=sum(train),
-            total_tokens=len(context),
+            trainable_tokens=sum(trajectory.loss_mask),
+            total_tokens=len(trajectory.token_ids),
             wall_ms=int((time.monotonic() - started) * 1000),
             generate_ms=int(generate_secs * 1000),
             env_ms=int(env_secs * 1000),

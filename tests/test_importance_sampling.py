@@ -8,7 +8,7 @@ import tensorplay as tp
 from megarl.batching import collate, from_trajectory
 from megarl.contracts import TrajectoryRecord
 from megarl.corrections import importance_correction
-from megarl.losses import TensorBatch, grpo_loss
+from megarl.losses import TensorBatch, policy_loss
 
 
 def test_token_correction_neutralizes_nan_and_respects_clip():
@@ -58,8 +58,10 @@ def test_sampling_logprobs_flow_into_batch_and_loss():
     assert tensors.sampling_logprobs is not None
     logits = tp.zeros((2, 4, 8), dtype=tp.float32)
     advantages = tp.tensor([-1.0, 1.0], dtype=tp.float32)
-    _, plain = grpo_loss(logits, tensors, advantages)
-    _, corrected = grpo_loss(logits, tensors, advantages, is_mode="token_truncate")
+    _, plain = policy_loss(logits, tensors, advantages, loss_type="bnpo")
+    _, corrected = policy_loss(
+        logits, tensors, advantages, loss_type="bnpo", is_mode="token_truncate"
+    )
     assert "is_correction_mean" in corrected
     assert not math.isclose(
         float(plain["mean_ratio"]), float(corrected["mean_ratio"]), abs_tol=1e-6
@@ -70,9 +72,10 @@ def test_correction_without_sampling_logprobs_is_rejected():
     tensors = TensorBatch(_batch(with_sampling=False))
     assert tensors.sampling_logprobs is None
     with pytest.raises(ValueError, match="sampling_logprobs"):
-        grpo_loss(
+        policy_loss(
             tp.zeros((2, 4, 8), dtype=tp.float32),
             tensors,
             tp.tensor([-1.0, 1.0], dtype=tp.float32),
+            loss_type="bnpo",
             is_mode="token_mask",
         )

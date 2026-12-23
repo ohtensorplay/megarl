@@ -51,9 +51,10 @@ class TrajectoryRecord:
     reward: float | None
     finish_reason: int
     payload_handle: int | None
-    # vLLM sampling logprobs; may differ from the trainer's recomputed
-    # logprobs. Empty means "no known mismatch" and disables IS correction.
+    # Sampling-engine logprobs; may differ from trainer recomputed logprobs.
     sampling_logprobs: list[float] = field(default_factory=list, kw_only=True)
+    # MoE router expert ids per sampled token (empty for dense models).
+    routed_experts: list[list[int]] = field(default_factory=list, kw_only=True)
 
 
 @dataclass(frozen=True, slots=True)
@@ -82,6 +83,19 @@ class AgentToolCall:
     turn: int
     ok: bool
     elapsed_ms: int
+
+
+@dataclass(frozen=True, slots=True)
+class AgentMediaAttachment:
+    """Out-of-band multimodal observation metadata on an ``AgentTrajectory`` (Rust-mirrored)."""
+
+    turn: int
+    insert_at: int
+    num_tokens: int
+    grid_hw: tuple[int, int]
+    content_hash: str
+    media_handle: int | None = None
+    evicted: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -114,8 +128,12 @@ class AgentTrajectory:
     finish_reason: int
     payload_handle: int | None
     sampling_logprobs: list[float] = field(default_factory=list, kw_only=True)
+    routed_experts: list[list[int]] = field(default_factory=list, kw_only=True)
     tool_calls: list[AgentToolCall] = field(default_factory=list, kw_only=True)
     step_rewards: list[float] = field(default_factory=list, kw_only=True)
+    branch_id: int | None = field(default=None, kw_only=True)
+    parent_branch_id: int | None = field(default=None, kw_only=True)
+    media_attachments: list[AgentMediaAttachment] = field(default_factory=list, kw_only=True)
 
 
 @dataclass(frozen=True, slots=True)
@@ -259,6 +277,7 @@ def decode(frame: bytes) -> tuple[str, Any]:
         data.setdefault("reward", None)
         data.setdefault("finish_reason", 0)
         data.setdefault("payload_handle", None)
+        data.setdefault("routed_experts", [])
         data["top_logprobs"] = [
             [tuple(pair) for pair in row] for row in data["top_logprobs"]
         ]
@@ -278,11 +297,27 @@ def decode(frame: bytes) -> tuple[str, Any]:
         data.setdefault("finish_reason", 0)
         data.setdefault("payload_handle", None)
         data.setdefault("sampling_logprobs", [])
+        data.setdefault("routed_experts", [])
         data.setdefault("step_rewards", [])
+        data.setdefault("branch_id", None)
+        data.setdefault("parent_branch_id", None)
+        data.setdefault("media_attachments", [])
         data["top_logprobs"] = [
             [tuple(pair) for pair in row] for row in data["top_logprobs"]
         ]
         data["tool_calls"] = [AgentToolCall(**call) for call in data["tool_calls"]]
+        data["media_attachments"] = [
+            AgentMediaAttachment(
+                turn=int(att["turn"]),
+                insert_at=int(att["insert_at"]),
+                num_tokens=int(att["num_tokens"]),
+                grid_hw=(int(att["grid_hw"][0]), int(att["grid_hw"][1])),
+                content_hash=str(att["content_hash"]),
+                media_handle=att.get("media_handle"),
+                evicted=bool(att.get("evicted", False)),
+            )
+            for att in data["media_attachments"]
+        ]
     return kind, KINDS[kind](**data)
 
 
