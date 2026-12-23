@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """GPU smoke: real-checkpoint updates for JustGRPO and AGRPO.
 
-Loads the tiny DiffusionGemma block-diffusion checkpoint through MegaLM's
+Loads the tiny DiffusionGemma block-diffusion checkpoint through MegaInfer's
 native adapter, runs AR-order (JustGRPO) and amortized step-level (AGRPO)
 generation, then performs a real forward/backward/optimizer step for each and
 audits gradients plus the resulting weight change.
@@ -25,14 +25,14 @@ import tensorplay as tp
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
-MEGALM_SRC = Path(
-    os.environ.get("MEGALM_SRC", ROOT.parent / "megaLM" / "src")
+MEGAINFER_SRC = Path(
+    os.environ.get("MEGAINFER_SRC", ROOT.parent / "megaInfer" / "src")
 )
-if MEGALM_SRC.exists():
-    sys.path.insert(0, str(MEGALM_SRC))
+if MEGAINFER_SRC.exists():
+    sys.path.insert(0, str(MEGAINFER_SRC))
 
-from megalm.kernels.ops import KernelPolicy  # noqa: E402
-from megalm.models.diffusiongemma import DiffusionGemmaForBlockDiffusion  # noqa: E402
+from megainfer.kernels.ops import KernelPolicy  # noqa: E402
+from megainfer.models.diffusiongemma import DiffusionGemmaForBlockDiffusion  # noqa: E402
 
 from megarl.dllm import DLLMSample, default_adapter  # noqa: E402
 from megarl.dllm.algorithms.agrpo import (  # noqa: E402
@@ -51,7 +51,7 @@ from megarl.trainer import TrainerConfig  # noqa: E402
 
 
 def default_checkpoint() -> str:
-    env = os.environ.get("MEGALM_TINY_DIFFUSIONGEMMA")
+    env = os.environ.get("MEGAINFER_TINY_DIFFUSIONGEMMA")
     if env:
         return env
     root = (
@@ -72,7 +72,7 @@ def _load(checkpoint: str, device: str):
         dtype=tp.float32,
         kernel_policy=KernelPolicy(use_triton=False),
     )
-    # MegaLM parameters are inference-first (requires_grad=False).
+    # MegaInfer parameters are inference-first (requires_grad=False).
     model.requires_grad_(True)
     model.train()
     return model

@@ -34,7 +34,7 @@ class TinyDLLM(tp.nn.Module):
 
 
 class TinyBlockDLLM(TinyDLLM):
-    """Minimal encode/denoise surface matching MegaLM's diffusion model."""
+    """Minimal encode/denoise surface matching MegaInfer's diffusion model."""
 
     def allocate_cache(self, capacity: int):
         return {"capacity": capacity, "length": 0}

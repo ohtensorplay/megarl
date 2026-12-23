@@ -2,7 +2,7 @@
 
 # megaRL
 
-**[TensorPlay](https://github.com/lexing-2026/TensorPlay) 生态的 RL 后训练基础设施。**
+**[TensorPlay](https://github.com/bluemoon-o2/TensorPlay) 生态的 RL 后训练基础设施。**
 
 <p>
   <a href="#关于">关于</a> ·
@@ -57,9 +57,9 @@ RL 后训练的主要开销在编排和数据搬运——序列化、rank-0 全�
 | 层 | 项目 | 职责 |
 | --- | --- | --- |
 | **RL 后训练** | **megaRL** | 异步控制面、陈旧度预算、rollout 网关、增量权重传输 |
-| **Rollout 引擎** | [MegaLM](https://github.com/ohtensorplay/megalm) | 模型执行、连续批处理、KV 缓存、logprobs、服务网关 |
-| **张量与算子基础** | [TensorPlay](https://github.com/lexing-2026/TensorPlay) | 张量运行时、算子分发、内核、序列化、设备抽象 |
-| **编译后端**（可选） | [tensorplay-tensorrt](https://github.com/lexing-2026/tensorplay-tensorrt) 等 | TensorPlay 的编译与后端加速 |
+| **Rollout 引擎** | [MegaInfer](https://github.com/ohtensorplay/megainfer) | 模型执行、连续批处理、KV 缓存、logprobs、服务网关 |
+| **张量与算子基础** | [TensorPlay](https://github.com/bluemoon-o2/TensorPlay) | 张量运行时、算子分发、内核、序列化、设备抽象 |
+| **编译后端**（可选） | [tensorplay-tensorrt](https://github.com/ohtensorplay/tensorplay-tensorrt) 等 | TensorPlay 的编译与后端加速 |
 
 TensorPlay 的 `PrivateUse1` 设备插件让 megaRL 无需重写控制面即可支持 MetaX / MLU / NPU（与 CUDA 并列）。
 
@@ -71,11 +71,11 @@ TensorPlay 的 `PrivateUse1` 设备插件让 megaRL 无需重写控制面即可�
 - **单一陈旧度预算**——用一个类型化旋钮（`max_staleness`）加基于容量的准入控制，避免配置膨胀。
 - **带外数据面**——控制面只看元数据；张量载荷通过带租约的句柄走共享内存 / RDMA。没有 Ray 张量序列化，控制路径也没有 GIL 税。
 - **增量优先、分片本地的权重同步**——在训练侧一次性转换到 rollout 的最终坐标，只传输变化的字节；没有 rank-0 全量暂存，也没有全局同步屏障。
-- **Rollout 即服务 + 嵌入式快速路径**——默认使用 Rust axum 网关和粘性路由来保留前缀局部性；单机实验可用进程内 megaLM `Engine.step()` 消费。两条路径都保留逐 token logprobs，并有对齐检查拒绝畸形的重要性采样比。
+- **Rollout 即服务 + 嵌入式快速路径**——默认使用 Rust axum 网关和粘性路由来保留前缀局部性；单机实验可用进程内 megaInfer `Engine.step()` 消费。两条路径都保留逐 token logprobs，并有对齐检查拒绝畸形的重要性采样比。
 - **窄后端 trait**——`RolloutService`、`WeightTransport`、`RewardFn` 可通过小而稳定的类型化配置替换。
 - **全异步控制器**——生成、奖励与训练重叠；长尾请求支持 `abort | wait | keep` 暂停模式；零方差组被丢弃并重填，而不是浪费一次前反向。
-- **Agentic RL（多轮工具调用）**——`AgentLoop` 在每一轮保留模型真实采样到的 token、logprob 与逐 token 版本；Rust 校验的 `AgentTrajectory` 帧与「仅 assistant token」损失掩码保证工具观测只进入上下文、不接收梯度；可插拔的 schema 校验工具注册表、CLEAN/REALIGN/FORK 前缀漂移处理、会话亲和与轮次折扣奖励直接复用同一控制器。生产选项：schema 只序列化一次、工具超时从提交时计时、`strict=False` 把工具失败变成错误观测、`max_workers` 并行执行同组多个 episode，`close()`／上下文管理器确定性回收线程。网络工具层的 HTTP 核心在 Rust（`megarl-nettools`，参考 MegaLM `remote_media.rs`）：校验式 DNS 解析、IP 字面量拦截、逐跳重定向校验、流式大小上限；`ToolHTTPProxy` 提供鉴权与动态 HTTP 工具注册。详见 [devdocs/agentic-rl.md](devdocs/agentic-rl.md)。
-- **扩散语言模型 RL（dLLM）**——用 d1 的单步 log-prob 估计与 wd1 的无比率目标，在掩码式与分块式扩散语言模型上做 GRPO 式 RL；确定性提示词掩码画布、`mean`/`mean_loo` 参数化、MegaLM rollout 适配器、逐去噪步轨迹录制／回放（out-of-band payload store）、同步与异步控制器、连续流匹配的 Flow-GRPO / DiffNFT 目标、JustGRPO（ICML 2026 Flexibility Trap，AR 精确似然 + top-entropy 快速模式）、AGRPO（ICML 2026 摊销式逐步 GRPO，无偏 MC 时间步估计）、GDSD（无似然引导式去噪器自蒸馏）、dOPSD（基于自身去噪轨迹特权信息的在线自蒸馏）、T3D（DDO 少步轨迹自蒸馏）、TIPS（arXiv 2610.22099，微型推理期可见性策略）、ReMaRL（arXiv 2611.22576，基于 Plackett–Luce 位置策略的学习式重掩码）与 PURL（arXiv 2611.11551v1，解掩码／编辑／token 联合似然），三者均位于命名空间化的 `megarl.dllm.algorithms.<algorithm>` 子包中；另有过程价值头与逐步 GAE，以及复用既有版本化线契约的训练通路；附真实 checkpoint GPU smoke 脚本。详见 [devdocs/dllm-rl.md](devdocs/dllm-rl.md)。
+- **Agentic RL（多轮工具调用）**——`AgentLoop` 在每一轮保留模型真实采样到的 token、logprob 与逐 token 版本；Rust 校验的 `AgentTrajectory` 帧与「仅 assistant token」损失掩码保证工具观测只进入上下文、不接收梯度；可插拔的 schema 校验工具注册表、CLEAN/REALIGN/FORK 前缀漂移处理、会话亲和与轮次折扣奖励直接复用同一控制器。生产选项：schema 只序列化一次、工具超时从提交时计时、`strict=False` 把工具失败变成错误观测、`max_workers` 并行执行同组多个 episode，`close()`／上下文管理器确定性回收线程。网络工具层的 HTTP 核心在 Rust（`megarl-nettools`，参考 MegaInfer `remote_media.rs`）：校验式 DNS 解析、IP 字面量拦截、逐跳重定向校验、流式大小上限；`ToolHTTPProxy` 提供鉴权与动态 HTTP 工具注册。详见 [devdocs/agentic-rl.md](devdocs/agentic-rl.md)。
+- **扩散语言模型 RL（dLLM）**——用 d1 的单步 log-prob 估计与 wd1 的无比率目标，在掩码式与分块式扩散语言模型上做 GRPO 式 RL；确定性提示词掩码画布、`mean`/`mean_loo` 参数化、MegaInfer rollout 适配器、逐去噪步轨迹录制／回放（out-of-band payload store）、同步与异步控制器、连续流匹配的 Flow-GRPO / DiffNFT 目标、JustGRPO（ICML 2026 Flexibility Trap，AR 精确似然 + top-entropy 快速模式）、AGRPO（ICML 2026 摊销式逐步 GRPO，无偏 MC 时间步估计）、GDSD（无似然引导式去噪器自蒸馏）、dOPSD（基于自身去噪轨迹特权信息的在线自蒸馏）、T3D（DDO 少步轨迹自蒸馏）、TIPS（arXiv 2610.22099，微型推理期可见性策略）、ReMaRL（arXiv 2611.22576，基于 Plackett–Luce 位置策略的学习式重掩码）与 PURL（arXiv 2611.11551v1，解掩码／编辑／token 联合似然），三者均位于命名空间化的 `megarl.dllm.algorithms.<algorithm>` 子包中；另有过程价值头与逐步 GAE，以及复用既有版本化线契约的训练通路；附真实 checkpoint GPU smoke 脚本。详见 [devdocs/dllm-rl.md](devdocs/dllm-rl.md)。
 - **奖励与算法工具箱**——每种算法一份生产实现：GRPO、BNPO、Dr.GRPO、DAPO、PPO（GAE + value clip）、CISPO、SAPO、LUSPO、VESPO 与反向 KL 蒸馏（`reverse_kl` / `opd`）统一走 `policy_loss`；支持 k1/k2/k3/low-var KL 估计器、正交的 OPD 优势惩罚项（`opd_kl_coef`，slime/SkyRL 方案），以及 `dpo_update` 中的 DPO（sigmoid/cDPO/IPO，可选参考模型）；另有 group/batch/none 奖励缩放、RLOO 与 REINFORCE 基线、`cu_seqlens` token 预算微批打包、批量模型奖励池、外部验证器和多模态 collator。
 - **四信号可观测性**——Prometheus `/metrics`（counter、gauge、真 histogram）、可选 OTLP 指标/链路、单行 JSON 日志与训练 trackers；RL 事件语义在 megaRL，底层原语来自共享包 `tensorplay-observability`。详见 [devdocs/observability.md](devdocs/observability.md)。
 
@@ -93,11 +93,11 @@ L4  控制面 (Rust, megarl-control)
 L3  数据面 (Rust, megarl-transport)
     类型化 TrajectoryRecord 帧 · shm / RDMA · 零拷贝
 L2  执行后端
-    Rollout (MegaLM engine / gateway) | Trainer (megaTrain 内核 + TensorPlay FSDP/stax) | Reward
+    Rollout (MegaInfer engine / gateway) | Trainer (megaTrain 内核 + TensorPlay FSDP/stax) | Reward
 L1  权重织物
     增量生成 · CUDA IPC / NCCL / shm / fs / RDMA · 版本握手
 L0  底座
-    TensorPlay p10 / tpx / stax + MegaLM + 设备插件
+    TensorPlay p10 / tpx / stax + MegaInfer + 设备插件
     (CUDA / MetaX / MLU / NPU / Vulkan / MPS)
 ```
 
@@ -132,7 +132,7 @@ python -m pip install -e ".[test]" \
 cargo build --manifest-path rust/Cargo.toml -p megarl-rs --bin megarl-gateway
 ```
 
-使用嵌入式 megaLM rollout 后端时安装 `rollout` 额外依赖（服务路径则部署配套的 `megalm-server`）：
+使用嵌入式 megaInfer rollout 后端时安装 `rollout` 额外依赖（服务路径则部署配套的 `megainfer-server`）：
 
 ```bash
 python -m pip install -e ".[rollout]"
@@ -203,7 +203,7 @@ results = asyncio.run(controller.run([Prompt(1, [128000, 872])], steps=100))
 | `src/megarl/controller.py`、`async_controller.py` | 同步与异步训练循环 |
 | `src/megarl/agent.py`、`tools.py` | Agentic 回合循环、工具注册表与控制器适配器 |
 | `src/megarl/nettools.py` | 网络工具：加固的 fetch / search 与带鉴权的工具代理（Rust 核心的薄适配层） |
-| `src/megarl/rollout.py`、`gateway.py`、`worker.py` | megaLM 适配器与 Rust HTTP 网关 |
+| `src/megarl/rollout.py`、`gateway.py`、`worker.py` | megaInfer 适配器与 Rust HTTP 网关 |
 | `src/megarl/weights.py`、`rdma.py`、`moe.py` | 增量权重织物、RDMA 传输、MoE 分片 |
 | `src/megarl/reward.py`、`losses.py`、`batching.py` | 奖励池、GRPO 损失、token 预算打包 |
 | `src/megarl/observability.py`、`grafana/` | RL 遥测、指标与面板 |
@@ -215,7 +215,7 @@ results = asyncio.run(controller.run([Prompt(1, [128000, 872])], steps=100))
 
 ## ✅ 实现状态
 
-已实现：带跨语言漂移检查的版本化线契约；Rust 控制面与 PyO3 绑定；同步与异步控制器；带逐 token logprobs 的嵌入式 megaLM rollout；奖励验证器与零方差过滤；TensorPlay 上的 GRPO 损失；带 SHA-256 校验的增量权重织物及共享内存 / RDMA 传输；批量奖励池与 MoE 分片转换；多模态轨迹；带 Prometheus 指标与 Grafana 面板的 Rust 网关；以及后端探测。
+已实现：带跨语言漂移检查的版本化线契约；Rust 控制面与 PyO3 绑定；同步与异步控制器；带逐 token logprobs 的嵌入式 megaInfer rollout；奖励验证器与零方差过滤；TensorPlay 上的 GRPO 损失；带 SHA-256 校验的增量权重织物及共享内存 / RDMA 传输；批量奖励池与 MoE 分片转换；多模态轨迹；带 Prometheus 指标与 Grafana 面板的 Rust 网关；以及后端探测。
 
 仍依赖硬件的工作：在真实 NIXL/ibverbs 网络上验证 RDMA provider，以及在 MetaX / MLU / NPU 硬件上验证外部设备插件。接口和回退路径已就位，只缺物理设备和网络凭据。
 
@@ -229,7 +229,7 @@ results = asyncio.run(controller.run([Prompt(1, [128000, 872])], steps=100))
 - [逐项缺口闭环清单](devdocs/gap-closure.md)
 - [固定版本的上游参考](refs/UPSTREAMS.md)——任何基准声明的必需证据
 - [贡献指南](CONTRIBUTING.md) · [行为准则](CODE_OF_CONDUCT.md) · [安全策略](SECURITY.md) · [更新日志](CHANGELOG.md)
-- [TensorPlay 源码](https://github.com/lexing-2026/TensorPlay) · [MegaLM 源码](https://github.com/ohtensorplay/megalm) · [TensorPlay 官网](https://tensorplay.cn) · [社区论坛](https://forum.tensorplay.org) · [ohtensorplay 组织](https://github.com/ohtensorplay)
+- [TensorPlay 源码](https://github.com/bluemoon-o2/TensorPlay) · [MegaInfer 源码](https://github.com/ohtensorplay/megainfer) · [TensorPlay 官网](https://tensorplay.cn) · [社区论坛](https://forum.tensorplay.org) · [ohtensorplay 组织](https://github.com/ohtensorplay)
 
 ---
 

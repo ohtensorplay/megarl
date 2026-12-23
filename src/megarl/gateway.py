@@ -3,7 +3,7 @@
 The HTTP server itself is Rust (`megarl-gateway`); this module only spawns it
 and the Python frame worker, and offers a small HTTP client for tests/tools.
 Keeping HTTP out of Python avoids the GIL on the service path and matches
-megaLM's axum-server + Python-GPU-worker split.
+megaInfer's axum-server + Python-GPU-worker split.
 """
 
 from __future__ import annotations

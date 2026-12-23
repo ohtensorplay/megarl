@@ -1,15 +1,32 @@
-"""Production reward verification: the Python layer is a thin Rust adapter."""
+"""Reward verification: pure Rust math/exact-match pool + external sandbox."""
 
-import json
 import subprocess
-import time
 from pathlib import Path
 
 import pytest
 
 from megarl.contracts import TrajectoryRecord
 from megarl import megarl_rs as native
-from megarl.reward import CodeRuleReward, MathRuleReward, RemoteReward, verify_rewards
+from megarl.env import SandboxResult
+from megarl.reward import (
+    BenchmarkReward,
+    CodeRuleReward,
+    MathRuleReward,
+    RemoteReward,
+    verify_rewards,
+)
+
+
+class _StubSandbox:
+    layer = "external_stub"
+
+    def run(self, code, *, language="python", timeout_ms=5000, memory_mb=512, stdin="", idempotent=True):
+        if "pass" in code:
+            return SandboxResult(exit_code=0, stdout="5", layer=self.layer)
+        return SandboxResult(exit_code=1, stdout="", stderr="failed", layer=self.layer)
+
+    def close(self):
+        return None
 
 
 def record(rid: int, token_ids: list[int]) -> TrajectoryRecord:
@@ -34,51 +51,42 @@ def test_math_reward_accepts_equivalent_forms():
     assert native.math_equivalent("\\frac{1}{2}", "0.5", 1e-5)
 
 
-def test_code_reward_runs_in_sandbox():
-    reward = CodeRuleReward(
-        render=lambda ids: "pass\n" if ids[0] == 1 else "fail\n",
-        command="/bin/sh",
-        args=["-c", 'read line; test "$line" = pass'],
-    )
-    assert reward(record(1, [1])) == 1.0
-    assert reward(record(2, [0])) == 0.0
+def test_code_and_benchmark_rewards_require_external_sandbox():
+    with pytest.raises(ValueError, match="SandboxExecutor"):
+        CodeRuleReward(render=lambda ids: "pass", sandbox=None)
+    with pytest.raises(ValueError, match="SandboxExecutor"):
+        BenchmarkReward({"tests": []}, render=lambda ids: "pass", sandbox=None)
 
-
-def test_sandbox_kills_timed_out_process_group():
-    start = time.monotonic()
-    result = json.loads(
-        native.run_sandboxed_json(
-            json.dumps(
-                {
-                    "command": "/bin/sh",
-                    "args": ["-c", "sleep 30"],
-                    "timeout_ms": 100,
-                }
-            )
-        )
+    sbx = _StubSandbox()
+    code_reward = CodeRuleReward(
+        render=lambda ids: "pass" if ids[0] == 1 else "fail",
+        sandbox=sbx,
     )
-    assert result["timed_out"] is True
-    assert result["succeeded"] is False
-    assert time.monotonic() - start < 3
+    assert code_reward(record(1, [1])) == 1.0
+    assert code_reward(record(2, [0])) == 0.0
+
+    bench = BenchmarkReward(
+        {
+            "benchmark": "humaneval",
+            "entry_point": "add",
+            "tests": [{"args": [2, 3], "expected": "5"}],
+        },
+        render=lambda ids: "# pass" if ids[0] == 1 else "# fail",
+        sandbox=sbx,
+    )
+    assert bench(record(1, [1])) == 1.0
+    assert bench(record(2, [0])) == 0.0
 
 
 def test_domain_routed_batch_preserves_order_and_reports_stats():
     requests = [
         {"request_id": 0, "domain": "math", "response": "0.5", "expected": "1/2"},
         {"request_id": 1, "domain": "generic", "response": "yes", "expected": "yes"},
-        {
-            "request_id": 2,
-            "domain": "code",
-            "response": "pass\n",
-            "expected": "",
-            "command": "/bin/sh",
-            "args": ["-c", 'read line; test "$line" = pass'],
-        },
     ]
-    outcomes, stats = verify_rewards(requests, workers=3)
-    assert [outcome.request_id for outcome in outcomes] == [0, 1, 2]
-    assert [outcome.reward for outcome in outcomes] == [1.0, 1.0, 1.0]
-    assert stats["completed"] == 3
+    outcomes, stats = verify_rewards(requests, workers=2)
+    assert [outcome.request_id for outcome in outcomes] == [0, 1]
+    assert [outcome.reward for outcome in outcomes] == [1.0, 1.0]
+    assert stats["completed"] == 2
     assert stats["failed"] == 0
     assert stats["timeouts"] == 0
 

@@ -35,7 +35,7 @@ class BlockDiffusionAdapter:
 
     Expects a model exposing ``allocate_cache(capacity)``, ``encode(ids, cache)``
     and ``denoise(canvas, caches, self_conditioning_logits=None)`` — the same
-    interface as ``megalm.models.diffusiongemma.DiffusionGemmaForBlockDiffusion``.
+    interface as ``megainfer.models.diffusiongemma.DiffusionGemmaForBlockDiffusion``.
     """
 
     def __call__(self, model, noisy_ids, tensors, config):

@@ -1,7 +1,7 @@
 """Python GPU worker behind the Rust rollout gateway.
 
 It speaks only versioned MGRL frames: metadata in, metadata out. The heavy
-generation loop runs here (megaLM `Engine` is Python), while HTTP, validation,
+generation loop runs here (megaInfer `Engine` is Python), while HTTP, validation,
 routing and coordination stay in Rust.
 """
 

@@ -41,12 +41,12 @@ body:
       label: Environment
       description: |
         Please provide: OS, GPU model and driver, CUDA version, Python version,
-        megaRL version/commit, TensorPlay and MegaLM versions, and how you
+        megaRL version/commit, TensorPlay and MegaInfer versions, and how you
         installed it (including whether the Rust extension was rebuilt).
       placeholder: |
         megaRL: 0.1.0 (commit ...)
         Python: 3.12.x, CUDA: 12.x, GPU: RTX 3090
-        TensorPlay: 1.3.0.dev..., MegaLM: 0.2.0, install: pip install -e ".[test]"
+        TensorPlay: 1.3.0.dev..., MegaInfer: 0.2.0, install: pip install -e ".[test]"
     validations:
       required: true
   - type: textarea

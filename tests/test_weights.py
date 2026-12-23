@@ -86,10 +86,10 @@ def test_snapshot_digest_matches_canonical_parameter_digest_vector():
     }
     snapshot = WeightSnapshot.from_tensors(tensors_, version=7)
     assert snapshot.digest == parameter_digest_for_tensors(tensors_)
-    # Shared canonical framing with megaLM's parameter_digest.
+    # Shared canonical framing with megaInfer's parameter_digest.
     assert (
         snapshot.digest
-        == "d32b83d3a6c32ab24257381d81489f61fb791b72265eeb717cd6f6b449ed2604"
+        == "754c800f9ee9c1eb08604172fab95e1aea94fbe8d430cb31adf2c7af3f51e526"
     )
 
 

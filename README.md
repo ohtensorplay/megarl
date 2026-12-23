@@ -2,7 +2,7 @@
 
 # megaRL
 
-**RL post-training infrastructure for the [TensorPlay](https://github.com/lexing-2026/TensorPlay) ecosystem.**
+**RL post-training infrastructure for the [TensorPlay](https://github.com/bluemoon-o2/TensorPlay) ecosystem.**
 
 <p>
   <a href="#about">About</a> ·
@@ -65,9 +65,9 @@ semantics in Python.
 | Layer | Project | Responsibility |
 | --- | --- | --- |
 | **RL post-training** | **megaRL** | Async control plane, staleness budget, rollout gateway, delta weight fabric |
-| **Rollout engine** | [MegaLM](https://github.com/ohtensorplay/megalm) | Model execution, continuous batching, KV cache, logprobs, serving gateway |
-| **Tensor & kernel foundation** | [TensorPlay](https://github.com/lexing-2026/TensorPlay) | Tensor runtime, operator dispatch, kernels, serialization, device abstraction |
-| **Compiler backends** (optional) | [tensorplay-tensorrt](https://github.com/lexing-2026/tensorplay-tensorrt) and others | Compilation and backend acceleration |
+| **Rollout engine** | [MegaInfer](https://github.com/ohtensorplay/megainfer) | Model execution, continuous batching, KV cache, logprobs, serving gateway |
+| **Tensor & kernel foundation** | [TensorPlay](https://github.com/bluemoon-o2/TensorPlay) | Tensor runtime, operator dispatch, kernels, serialization, device abstraction |
+| **Compiler backends** (optional) | [tensorplay-tensorrt](https://github.com/ohtensorplay/tensorplay-tensorrt) and others | Compilation and backend acceleration |
 
 TensorPlay's `PrivateUse1` device plugins let megaRL target MetaX / MLU / NPU
 alongside CUDA without rewriting the control plane.
@@ -89,7 +89,7 @@ alongside CUDA without rewriting the control plane.
   into final rollout coordinates and transfer only changed bytes; no rank-0
   full staging and no global synchronization barrier.
 - **Rollout as a service, plus an embedded fast path** — a Rust axum gateway
-  with sticky routing for prefix locality by default; in-process megaLM
+  with sticky routing for prefix locality by default; in-process megaInfer
   `Engine.step()` consumption for single-node experiments. Per-token logprobs
   are preserved across both paths, with alignment guards that refuse malformed
   importance ratios.
@@ -109,12 +109,12 @@ alongside CUDA without rewriting the control plane.
   private/IP-literal hosts, redirect re-validation, streaming size caps) and a
   pluggable `search` tool, plus an authenticated `ToolHTTPProxy` with dynamic
   HTTP-backed handlers and schema discovery for external agents. Ported from
-  MegaLM's SSRF-safe media fetcher; patterns from the pinned AReaL / SkyRL /
+  MegaInfer's SSRF-safe media fetcher; patterns from the pinned AReaL / SkyRL /
   vLLM tool services.
 - **Diffusion LM RL (dLLM)** — GRPO-style RL for masked and block diffusion
   language models via d1's one-step log-prob estimator and wd1's ratio-free
   objective; deterministic prompt-mask canvas, `mean`/`mean_loo`
-  parameterisations, MegaLM rollout adapter, per-step denoising-trajectory
+  parameterisations, MegaInfer rollout adapter, per-step denoising-trajectory
   recording/replay with an out-of-band payload store, sync + async controllers,
   continuous Flow-GRPO / DiffNFT objectives for flow-matching generators,
   JustGRPO (ICML 2026 Flexibility Trap) with exact AR likelihood and top-entropy
@@ -173,11 +173,11 @@ L4  Control plane (Rust, megarl-control)
 L3  Data plane (Rust, megarl-transport)
     typed TrajectoryRecord frames · shm / RDMA · zero-copy
 L2  Execution backends
-    Rollout (MegaLM engine / gateway) | Trainer (megaTrain core + TensorPlay FSDP/stax) | Reward
+    Rollout (MegaInfer engine / gateway) | Trainer (megaTrain core + TensorPlay FSDP/stax) | Reward
 L1  Weight fabric
     delta generation · CUDA IPC / NCCL / shm / fs / RDMA · version handshake
 L0  Substrate
-    TensorPlay p10 / tpx / stax + MegaLM + device plugins
+    TensorPlay p10 / tpx / stax + MegaInfer + device plugins
     (CUDA / MetaX / MLU / NPU / Vulkan / MPS)
 ```
 
@@ -217,8 +217,8 @@ binary separately if you want to run the HTTP end-to-end tests:
 cargo build --manifest-path rust/Cargo.toml -p megarl-rs --bin megarl-gateway
 ```
 
-To use the embedded megaLM rollout backend, install the `rollout` extra (or a
-matching `megalm-server` for the service path):
+To use the embedded megaInfer rollout backend, install the `rollout` extra (or a
+matching `megainfer-server` for the service path):
 
 ```bash
 python -m pip install -e ".[rollout]"
@@ -332,7 +332,7 @@ provide bounded parallelism with deterministic cleanup. See
 | `src/megarl/controller.py`, `async_controller.py` | Sync and async training loops |
 | `src/megarl/agent.py`, `tools.py` | Agentic episode loop, tool registry and controller adapters |
 | `src/megarl/nettools.py` | Network tools: hardened fetch/search and authenticated tool proxy (thin adapter over Rust) |
-| `src/megarl/rollout.py`, `gateway.py`, `worker.py` | megaLM adapter and Rust HTTP gateway |
+| `src/megarl/rollout.py`, `gateway.py`, `worker.py` | megaInfer adapter and Rust HTTP gateway |
 | `src/megarl/weights.py`, `rdma.py`, `moe.py` | Delta weight fabric, RDMA transport, MoE shards |
 | `src/megarl/reward.py`, `losses.py`, `batching.py` | Reward pool, GRPO loss, token-budget packing |
 | `src/megarl/observability.py` | RL telemetry → shared metrics/tracking |
@@ -347,7 +347,7 @@ provide bounded parallelism with deterministic cleanup. See
 
 Implemented: the versioned wire contract with cross-language drift checks;
 Rust control plane and PyO3 bindings; sync and async controllers; embedded
-megaLM rollout with per-token logprobs; reward verifiers and zero-variance
+megaInfer rollout with per-token logprobs; reward verifiers and zero-variance
 filtering; GRPO loss on TensorPlay; delta weight fabric with SHA-256
 verification plus shared-memory and RDMA transports; batched reward pool and
 MoE shard conversion; multimodal trajectories; the Rust gateway with Prometheus
@@ -369,7 +369,7 @@ and fabric credentials are needed.
 - [Gap-by-gap closure checklist](devdocs/gap-closure.md)
 - [Pinned upstream references](refs/UPSTREAMS.md) — required evidence for any benchmark claim
 - [Contributing guide](CONTRIBUTING.md) · [Code of Conduct](CODE_OF_CONDUCT.md) · [Security policy](SECURITY.md) · [Changelog](CHANGELOG.md)
-- [TensorPlay source](https://github.com/lexing-2026/TensorPlay) · [MegaLM source](https://github.com/ohtensorplay/megalm) · [TensorPlay website](https://tensorplay.cn) · [Community forum](https://forum.tensorplay.org) · [ohtensorplay organization](https://github.com/ohtensorplay)
+- [TensorPlay source](https://github.com/bluemoon-o2/TensorPlay) · [MegaInfer source](https://github.com/ohtensorplay/megainfer) · [TensorPlay website](https://tensorplay.cn) · [Community forum](https://forum.tensorplay.org) · [ohtensorplay organization](https://github.com/ohtensorplay)
 
 ---
 

@@ -1,4 +1,4 @@
-"""dLLM rollout adapter for the MegaLM generator (keeps the Rust wire contract
+"""dLLM rollout adapter for the MegaInfer generator (keeps the Rust wire contract
 unchanged); see package docstring for details."""
 
 from __future__ import annotations
@@ -13,7 +13,7 @@ from ..rollout import RolloutService
 
 @dataclasses.dataclass(frozen=True, slots=True)
 class DLLMRolloutConfig:
-    """Generation knobs forwarded to the megaLM diffusion sampler."""
+    """Generation knobs forwarded to the megaInfer diffusion sampler."""
 
     max_new_tokens: int = 256
     max_denoising_steps: int = 48
@@ -35,10 +35,10 @@ class DLLMRolloutConfig:
 
 
 class DLLMRollout(RolloutService):
-    """Adapter from a MegaLM-style dLLM generator to ``RolloutService``.
+    """Adapter from a MegaInfer-style dLLM generator to ``RolloutService``.
 
     ``sampling_config`` may be a ``DiffusionSamplingConfig`` instance from
-    megaLM or any object with the same fields; importing megaLM lazily keeps
+    megaInfer or any object with the same fields; importing megaInfer lazily keeps
     the base install (CPU unit tests) free of the rollout extra.
     """
 
@@ -124,9 +124,9 @@ class DLLMRollout(RolloutService):
 
 
 def _diffusion_sampling_config(**kwargs) -> Any:
-    """Build megaLM's sampling config lazily, or a local stand-in on CPU."""
+    """Build megaInfer's sampling config lazily, or a local stand-in on CPU."""
     try:
-        from megalm.models.diffusiongemma import DiffusionSamplingConfig
+        from megainfer.models.diffusiongemma import DiffusionSamplingConfig
     except Exception:  # pragma: no cover - optional rollout dependency
         return SimpleNamespace(**kwargs)
     return DiffusionSamplingConfig(**kwargs)

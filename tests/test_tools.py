@@ -5,10 +5,10 @@ import time
 
 import pytest
 
+from megarl.env import SandboxResult, make_sandbox_python_tool
 from megarl.observability import Telemetry
 from megarl.tools import (
     CALCULATOR_TOOL,
-    PYTHON_TOOL,
     ParsedToolCall,
     Tool,
     ToolError,
@@ -168,8 +168,17 @@ def test_calculator_rejects_code_injection():
     assert calculator({"expr": "(2+3)*4"}) == "20.0"
 
 
-def test_sandboxed_python_tool_is_resource_limited():
-    result = PYTHON_TOOL.invoke({"code": "print(2+2)", "timeout_ms": 2000, "memory_mb": 128})
+def test_sandbox_python_tool_uses_sandbox_executor():
+    class _FakeExecutor:
+        def run(self, code, *, language="python", timeout_ms=5000, memory_mb=512, stdin="", idempotent=True):
+            assert language == "python" and "2+2" in code
+            return SandboxResult(exit_code=0, stdout="4\n", layer="external")
+
+        def close(self):
+            return None
+
+    py_tool = make_sandbox_python_tool(_FakeExecutor())
+    result = py_tool.invoke({"code": "print(2+2)", "timeout_ms": 2000, "memory_mb": 128})
     payload = json.loads(result)
     assert payload["succeeded"] is True
-    assert "4" in payload["stdout"]
+    assert payload["stdout"] == "4\n"

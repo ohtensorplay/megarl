@@ -18,7 +18,6 @@ import dataclasses
 import json
 import math
 import operator
-import sys
 import threading
 import time
 from concurrent.futures import Future, ThreadPoolExecutor, TimeoutError as FutureTimeout
@@ -337,45 +336,3 @@ CALCULATOR_TOOL = Tool(
     timeout_secs=2.0,
     max_result_chars=128,
 )
-
-
-def sandboxed_python(arguments: dict[str, Any]) -> str:
-    """Run Python source in the Rust resource-limited sandbox (hard timeout)."""
-    code = arguments.get("code")
-    if not isinstance(code, str) or not code.strip():
-        raise ValueError("code must be a non-empty string")
-    config = json.dumps(
-        {
-            "command": sys.executable,
-            "args": ["-I", "-"],  # read the program from stdin under the sandbox
-            "stdin": code,
-            "timeout_ms": int(arguments.get("timeout_ms", 5_000)),
-            "memory_mb": int(arguments.get("memory_mb", 256)),
-            "max_output_bytes": 1 << 16,
-        }
-    )
-    return _native.run_sandboxed_json(config)
-
-
-PYTHON_TOOL = Tool(
-    name="python",
-    description="Run Python code in a CPU/memory/time-limited sandbox.",
-    parameters={
-        "type": "object",
-        "required": ["code"],
-        "properties": {
-            "code": {"type": "string", "minLength": 1},
-            "timeout_ms": {"type": "integer", "minimum": 100, "maximum": 60_000},
-            "memory_mb": {"type": "integer", "minimum": 64, "maximum": 4096},
-        },
-        "additionalProperties": False,
-    },
-    handler=sandboxed_python,
-    timeout_secs=10.0,
-    max_result_chars=4096,
-)
-
-
-def default_registry(telemetry: Telemetry | None = None) -> ToolRegistry:
-    """Registry with the built-in calculator and sandboxed Python tools."""
-    return ToolRegistry([CALCULATOR_TOOL, PYTHON_TOOL], telemetry=telemetry)

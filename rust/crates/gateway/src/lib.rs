@@ -2,7 +2,7 @@
 //!
 //! The HTTP frontend owns parsing, validation, per-token logprob transport,
 //! routing and weight-update coordination. GPU work stays in Python workers
-//! behind the versioned MGRL frame protocol (the same split megaLM uses for
+//! behind the versioned MGRL frame protocol (the same split megaInfer uses for
 //! its axum server + Python worker). No GIL, no tensor serialization through
 //! the gateway.
 

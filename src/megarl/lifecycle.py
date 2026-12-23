@@ -4,7 +4,7 @@ A single lock owns the engine state so pause/resume cannot interleave with
 generation. `pause` fences admission first (no new generation is accepted),
 then drains in-flight requests against a deadline, optionally releases GPU
 memory, and reports the resulting phase. `resume` restores memory and continues
-generation. The callbacks are supplied by the engine owner (megaLM engine or a
+generation. The callbacks are supplied by the engine owner (megaInfer engine or a
 test double); all coordination, draining and epoch guarding live here.
 
 This mirrors AReaL's pause -> pause_generation -> offload and onload ->

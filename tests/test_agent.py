@@ -24,6 +24,7 @@ from megarl.async_controller import AsyncControllerConfig
 from megarl.batching import RLBatch, collate, from_trajectory
 from megarl.contracts import AgentTrajectory, RolloutRequest, TrajectoryRecord
 from megarl.controller import ControllerConfig, Prompt
+from megarl.env import ToolRegistryEnv
 from megarl.observability import Telemetry
 from megarl.tools import CALCULATOR_TOOL, ToolRegistry
 from megarl.trainer import TensorPlayTrainer, TrainerConfig
@@ -82,13 +83,16 @@ class FakeTrainer:
 def make_loop(replies, registry=None, **config):
     rollout = ScriptedRollout(replies)
     telemetry = Telemetry()
+    agent_cfg = AgentConfig(**config)
+    env = None
     if registry is not None:
         registry.telemetry = telemetry
+        env = ToolRegistryEnv(registry, strict=agent_cfg.strict)
     loop = AgentLoop(
         rollout,
         ByteTokenizer(),
-        registry,
-        config=AgentConfig(**config),
+        env=env,
+        config=agent_cfg,
         telemetry=telemetry,
         version_provider=lambda: 5,
     )
@@ -143,7 +147,7 @@ def test_multiturn_tool_episode_preserves_tokens_and_masks():
     # Session affinity is set so all turns hit the same gateway worker.
     assert all(r.session_id == 1 for r in rollout.requests)
     assert len(rollout.requests) == 2
-    loop.registry.close()
+    loop.close()
 
 
 def test_plain_answer_terminates_without_tools():
@@ -171,8 +175,8 @@ def test_max_turns_and_max_tokens_are_reported():
     )
     traj2 = loop2.run(Prompt(4, [1]))
     assert traj2.finish_reason == 2  # MAX_TOKENS
-    loop2.registry.close()
-    loop.registry.close()
+    loop2.close()
+    loop.close()
 
 
 def trajectory_turns(trajectory):
@@ -197,7 +201,7 @@ def test_unknown_tool_aborts_before_any_tool_tokens_are_added():
     assert traj.finish_reason == 3  # TOOL_ERROR
     assert not any(role == 2 for role in traj.token_roles)
     assert any(e["event"] == "agent_tool_error" for e in telemetry.events)
-    loop.registry.close()
+    loop.close()
 
 
 def test_non_strict_mode_turns_tool_failure_into_observation():
@@ -210,7 +214,7 @@ def test_non_strict_mode_turns_tool_failure_into_observation():
     assert any(role == 2 for role in traj.token_roles)  # error observation appended
     assert traj.tool_calls and traj.tool_calls[0].ok is False
     assert any(e["event"] == "agent_tool_error" for e in telemetry.events)
-    loop.registry.close()
+    loop.close()
 
 
 def test_prefix_reconciliation_classifies_drift():
@@ -243,7 +247,7 @@ def test_prompt_provider_realign_masks_diverged_assistant_tokens():
     assert any(mask == 1 for mask in traj.loss_mask)  # later turns still train
     assert any(e["event"] == "agent_realign" for e in telemetry.events)
     assert len(rollout.requests) == 2
-    loop.registry.close()
+    loop.close()
 
 
 def test_agent_trajectory_batches_with_assistant_only_loss_mask():
@@ -263,7 +267,7 @@ def test_agent_trajectory_batches_with_assistant_only_loss_mask():
         for keep, role in zip(response, traj.token_roles[traj.prompt_len :])
         if role != 1
     )
-    loop.registry.close()
+    loop.close()
 
 
 def test_agentic_mask_reaches_real_trainer_gradients():
@@ -291,7 +295,7 @@ def test_agentic_mask_reaches_real_trainer_gradients():
     trainer.update(masked_batch, [1.0], dry_run=True)
     grad2 = trainer.policy.head.weight.grad
     assert grad2 is None or all(abs(float(v)) < 1e-9 for v in grad2.flatten().tolist())
-    loop.registry.close()
+    loop.close()
 
 
 def test_agentic_controller_runs_through_normal_pipeline():
@@ -305,7 +309,7 @@ def test_agentic_controller_runs_through_normal_pipeline():
         ControllerConfig(group_size=2, max_tokens_per_batch=4096),
         rollout=rollout,
         tokenizer=ByteTokenizer(),
-        registry=ToolRegistry([CALCULATOR_TOOL]),
+        env=ToolRegistryEnv(ToolRegistry([CALCULATOR_TOOL])),
         reward_fn=lambda traj: 1.0 if traj.tool_calls else 0.0,
         trainer=trainer,
     )
@@ -391,7 +395,11 @@ def test_parallel_agent_rollout_is_ordered_and_faster():
 def test_agent_context_managers_release_threads():
     with ToolRegistry([CALCULATOR_TOOL]) as registry:
         assert registry.names() == ["calculator"]
-    with AgentLoop(_ThreadSafeSleepRollout(delay=0), ByteTokenizer(), registry) as loop:
+    with AgentLoop(
+        _ThreadSafeSleepRollout(delay=0),
+        ByteTokenizer(),
+        env=ToolRegistryEnv(registry),
+    ) as loop:
         loop.run(Prompt(3, [1]))
     # Exiting the loop closed the registry pool; a second close is a no-op.
     registry.close()

@@ -9,13 +9,10 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 
 use crate::math::verify_math;
-use crate::sandbox::{run_sandboxed, SandboxConfig};
-use crate::seccomp::{FirejailMode, SeccompMode};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Domain {
     Math,
-    Code,
     Generic,
 }
 
@@ -23,7 +20,6 @@ impl Domain {
     pub fn from_str(name: &str) -> Self {
         match name.trim().to_ascii_lowercase().as_str() {
             "math" | "math_rule" | "gsm8k" | "math_verify" => Domain::Math,
-            "code" | "human_eval" | "program" | "python" => Domain::Code,
             _ => Domain::Generic,
         }
     }
@@ -31,7 +27,6 @@ impl Domain {
     pub fn as_str(self) -> &'static str {
         match self {
             Domain::Math => "math",
-            Domain::Code => "code",
             Domain::Generic => "generic",
         }
     }
@@ -49,34 +44,10 @@ pub struct VerifyRequest {
     pub expected: String,
     #[serde(default = "default_tolerance")]
     pub tolerance: f64,
-    /// Executable used by the code domain (e.g. `python3`).
-    #[serde(default)]
-    pub command: String,
-    #[serde(default)]
-    pub args: Vec<String>,
-    #[serde(default = "default_timeout_ms")]
-    pub timeout_ms: u64,
-    #[serde(default = "default_memory_mb")]
-    pub memory_mb: u64,
-    /// Isolation layer for the code domain (same shape as `BenchmarkSpec`).
-    #[serde(default)]
-    pub seccomp: SeccompMode,
-    #[serde(default)]
-    pub firejail: FirejailMode,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub firejail_profile: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub firejail_bin: Option<String>,
 }
 
 fn default_tolerance() -> f64 {
     1e-5
-}
-fn default_timeout_ms() -> u64 {
-    5_000
-}
-fn default_memory_mb() -> u64 {
-    512
 }
 
 impl Default for VerifyRequest {
@@ -87,14 +58,6 @@ impl Default for VerifyRequest {
             response: String::new(),
             expected: String::new(),
             tolerance: default_tolerance(),
-            command: String::new(),
-            args: Vec::new(),
-            timeout_ms: default_timeout_ms(),
-            memory_mb: default_memory_mb(),
-            seccomp: SeccompMode::Blacklist,
-            firejail: FirejailMode::Auto,
-            firejail_profile: None,
-            firejail_bin: None,
         }
     }
 }
@@ -110,9 +73,6 @@ pub struct VerifyOutcome {
     pub retries: u32,
     #[serde(default)]
     pub timed_out: bool,
-    /// Isolation layer actually applied (code domain only).
-    #[serde(default)]
-    pub sandbox: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
@@ -261,33 +221,6 @@ pub fn verify_one(request: &VerifyRequest) -> VerifyOutcome {
                 0.0
             };
         }
-        Domain::Code => {
-            outcome.verifier = "sandboxed_exec".into();
-            if request.command.is_empty() {
-                outcome.error = Some("code domain requires a command".into());
-                return outcome;
-            }
-            let config = SandboxConfig {
-                timeout_ms: request.timeout_ms,
-                memory_mb: request.memory_mb,
-                seccomp: request.seccomp,
-                firejail: request.firejail,
-                firejail_profile: request.firejail_profile.clone(),
-                firejail_bin: request.firejail_bin.clone(),
-                ..SandboxConfig::default()
-            };
-            match run_sandboxed(&request.command, &request.args, request.response.as_bytes(), &config) {
-                Ok(result) => {
-                    outcome.sandbox = result.sandbox.clone();
-                    outcome.timed_out = result.timed_out;
-                    if result.timed_out {
-                        outcome.error = Some("code verifier timed out".into());
-                    }
-                    outcome.reward = if result.succeeded() { 1.0 } else { 0.0 };
-                }
-                Err(e) => outcome.error = Some(e.to_string()),
-            }
-        }
     }
     outcome
 }
@@ -311,7 +244,6 @@ mod tests {
     #[test]
     fn routes_domains() {
         assert_eq!(route_domain("GSM8K"), Domain::Math);
-        assert_eq!(route_domain("human_eval"), Domain::Code);
         assert_eq!(route_domain("something_else"), Domain::Generic);
     }
 
@@ -332,24 +264,6 @@ mod tests {
             ..VerifyRequest::default()
         };
         assert_eq!(verify_one(&generic).reward, 1.0);
-    }
-
-    #[test]
-    fn code_domain_uses_sandbox() {
-        let ok = VerifyRequest {
-            domain: "code".into(),
-            command: "/bin/sh".into(),
-            args: vec!["-c".into(), "read line; test \"$line\" = pass".into()],
-            response: "pass\n".into(),
-            timeout_ms: 2_000,
-            ..VerifyRequest::default()
-        };
-        let outcome = verify_one(&ok);
-        assert_eq!(outcome.reward, 1.0);
-        assert!(outcome.error.is_none());
-
-        let fail = VerifyRequest { response: "nope\n".into(), ..ok };
-        assert_eq!(verify_one(&fail).reward, 0.0);
     }
 
     #[test]

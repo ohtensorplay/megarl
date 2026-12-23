@@ -9,7 +9,6 @@ members = [
     "crates/reward",
     "crates/reward-service",
     "crates/agent",
-    "crates/nettools",
 ]
 resolver = "2"
 
@@ -35,5 +34,4 @@ megarl-transport = { path = "crates/transport" }
 megarl-gateway = { path = "crates/gateway" }
 megarl-reward = { path = "crates/reward" }
 megarl-agent = { path = "crates/agent" }
-megarl-nettools = { path = "crates/nettools" }
 tokio = { version = "1", features = ["full"] }

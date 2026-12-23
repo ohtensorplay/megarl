@@ -1,4 +1,4 @@
-"""Diffusion language model post-training (TensorPlay / MegaLM stack).
+"""Diffusion language model post-training (TensorPlay / MegaInfer stack).
 
 See ``devdocs/dllm-rl.md`` for the full method and paper references.
 """

@@ -74,7 +74,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added (network tool layer)
 
-- Rust `megarl-nettools` crate (port of MegaLM's
+- Rust `megarl-nettools` crate (port of MegaInfer's
   `remote_media.rs`) provides an SSRF-hardened HTTP core — validating DNS
   resolver, IP-literal guard, per-hop redirect re-validation, layered timeouts,
   classified retries and streaming size caps — exposed through the
@@ -182,7 +182,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   bindings.
 - Synchronous and fully asynchronous controllers with zero-variance group
   dropping, token-budget packing and GRPO loss on TensorPlay.
-- Embedded megaLM rollout adapter with per-token processed logprobs and
+- Embedded megaInfer rollout adapter with per-token processed logprobs and
   alignment guards; axum rollout gateway with a Python frame worker.
 - Delta weight fabric with SHA-256 verification, filesystem and shared-memory
   transports, plus an RDMA one-sided write transport with tensor-parallel shard

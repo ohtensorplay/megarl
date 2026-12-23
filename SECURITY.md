@@ -35,8 +35,8 @@ before publishing an advisory.
 - The pinned third-party checkouts under `refs/` are read-only design
   references; report vulnerabilities in those projects to their own maintainers.
 - Report vulnerabilities in TensorPlay itself to the
-  [TensorPlay project](https://github.com/lexing-2026/TensorPlay/security/advisories/new)
-  and in MegaLM to the
-  [MegaLM project](https://github.com/ohtensorplay/megalm/security/advisories/new).
+  [TensorPlay project](https://github.com/bluemoon-o2/TensorPlay/security/advisories/new)
+  and in MegaInfer to the
+  [MegaInfer project](https://github.com/ohtensorplay/megainfer/security/advisories/new).
 - General bugs that are not security-sensitive belong in the
   [issue tracker](https://github.com/ohtensorplay/megarl/issues/new/choose).

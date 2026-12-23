@@ -4,7 +4,7 @@
 These three algorithms train decoding policies around a DiffusionGemma dLLM.
 TIPS and ReMaRL keep the backbone frozen and train a small auxiliary policy;
 PURL trains the predictor jointly with its edit/unmask planners. The script
-loads the tiny DiffusionGemma checkpoint through MegaLM's native adapter,
+loads the tiny DiffusionGemma checkpoint through MegaInfer's native adapter,
 generates trajectories, packs them, then performs a real forward/backward and
 optimizer step, auditing gradients and the resulting weight change.
 
@@ -32,12 +32,12 @@ import tensorplay as tp
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
-MEGALM_SRC = Path(os.environ.get("MEGALM_SRC", ROOT.parent / "megaLM" / "src"))
-if MEGALM_SRC.exists():
-    sys.path.insert(0, str(MEGALM_SRC))
+MEGAINFER_SRC = Path(os.environ.get("MEGAINFER_SRC", ROOT.parent / "megaInfer" / "src"))
+if MEGAINFER_SRC.exists():
+    sys.path.insert(0, str(MEGAINFER_SRC))
 
-from megalm.kernels.ops import KernelPolicy  # noqa: E402
-from megalm.models.diffusiongemma import DiffusionGemmaForBlockDiffusion  # noqa: E402
+from megainfer.kernels.ops import KernelPolicy  # noqa: E402
+from megainfer.models.diffusiongemma import DiffusionGemmaForBlockDiffusion  # noqa: E402
 
 from megarl.contracts import RolloutRequest, SamplingParams, TrajectoryRecord  # noqa: E402
 from megarl.dllm import from_dllm_record  # noqa: E402
@@ -57,7 +57,7 @@ from megarl.trainer import TrainerConfig  # noqa: E402
 
 
 def default_checkpoint() -> str:
-    env = os.environ.get("MEGALM_TINY_DIFFUSIONGEMMA")
+    env = os.environ.get("MEGAINFER_TINY_DIFFUSIONGEMMA")
     if env:
         return env
     root = (

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """GPU smoke test: one real DiffusionGemma dLLM RL update.
 
-Loads a DiffusionGemma block-diffusion checkpoint through MegaLM's native
+Loads a DiffusionGemma block-diffusion checkpoint through MegaInfer's native
 adapter, builds a deterministic canvas with megaRL's dLLM collator, and runs a
 real forward/backward/optimizer step using ``BlockDiffusionAdapter``.
 
@@ -27,14 +27,14 @@ import tensorplay as tp
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
-MEGALM_SRC = Path(
-    os.environ.get("MEGALM_SRC", ROOT.parent / "megaLM" / "src")
+MEGAINFER_SRC = Path(
+    os.environ.get("MEGAINFER_SRC", ROOT.parent / "megaInfer" / "src")
 )
-if MEGALM_SRC.exists():
-    sys.path.insert(0, str(MEGALM_SRC))
+if MEGAINFER_SRC.exists():
+    sys.path.insert(0, str(MEGAINFER_SRC))
 
-from megalm.kernels.ops import KernelPolicy  # noqa: E402
-from megalm.models.diffusiongemma import DiffusionGemmaForBlockDiffusion  # noqa: E402
+from megainfer.kernels.ops import KernelPolicy  # noqa: E402
+from megainfer.models.diffusiongemma import DiffusionGemmaForBlockDiffusion  # noqa: E402
 
 from megarl.dllm import (  # noqa: E402
     BlockDiffusionAdapter,
@@ -47,7 +47,7 @@ from megarl.trainer import TrainerConfig  # noqa: E402
 
 
 def default_checkpoint() -> str:
-    env = os.environ.get("MEGALM_TINY_DIFFUSIONGEMMA")
+    env = os.environ.get("MEGAINFER_TINY_DIFFUSIONGEMMA")
     if env:
         return env
     cache = Path.home() / ".cache/huggingface/hub"
@@ -56,7 +56,7 @@ def default_checkpoint() -> str:
     if not snapshots:
         raise SystemExit(
             "no tiny DiffusionGemma checkpoint found; pass --checkpoint or set "
-            "MEGALM_TINY_DIFFUSIONGEMMA"
+            "MEGAINFER_TINY_DIFFUSIONGEMMA"
         )
     return str(snapshots[0])
 
@@ -78,7 +78,7 @@ def main() -> int:
         dtype=tp.float32,
         kernel_policy=KernelPolicy(use_triton=False),
     )
-    # MegaLM builds inference-first parameters (requires_grad=False). RL must
+    # MegaInfer builds inference-first parameters (requires_grad=False). RL must
     # explicitly unfreeze them before the optimizer/trainer sees the model.
     model.requires_grad_(True)
     model.train()

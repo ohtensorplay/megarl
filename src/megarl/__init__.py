@@ -5,6 +5,24 @@ from .agent import (
     AgentLoop,
     AgenticController,
     AsyncAgenticController,
+    deduplicate_shared_prefix_masks,
+)
+from .env import (
+    E2BSandboxBackend,
+    EnvBackend,
+    EnvResetResult,
+    EnvStepResult,
+    ForkableEnvBackend,
+    MCPEnvBackend,
+    OpenEnvBackend,
+    SandboxExecutor,
+    SandboxResult,
+    SandboxTerminatedError,
+    StatefulSandbox,
+    ToolRegistryEnv,
+    exec_and_wait,
+    make_sandbox_python_tool,
+    truncate_observation,
 )
 from .control import LeaseTable, StalenessBudget, VersionLedger
 from .dllm import (
@@ -224,13 +242,6 @@ from .dllm.trajectory import (
 )
 from .lifecycle import EngineLifecycle
 from .losses import diffu_grpo_loss
-from .nettools import (
-    HTTPSearchBackend,
-    ToolHTTPProxy,
-    default_network_registry,
-    make_fetch_tool,
-    make_search_tool,
-)
 from .tools import Tool, ToolRegistry
 from .contracts import (
     MAGIC,
@@ -330,6 +341,22 @@ __all__ = [
     "AgentConfig",
     "AgentLoop",
     "AgenticController",
+    "deduplicate_shared_prefix_masks",
+    "E2BSandboxBackend",
+    "EnvBackend",
+    "EnvResetResult",
+    "EnvStepResult",
+    "ForkableEnvBackend",
+    "MCPEnvBackend",
+    "OpenEnvBackend",
+    "SandboxExecutor",
+    "SandboxResult",
+    "SandboxTerminatedError",
+    "StatefulSandbox",
+    "ToolRegistryEnv",
+    "exec_and_wait",
+    "make_sandbox_python_tool",
+    "truncate_observation",
     "AsyncAGRPOController",
     "AsyncAgenticController",
     "AsyncDLLMController",
@@ -407,11 +434,6 @@ __all__ = [
     "TrajectoryGenerationConfig",
     "Tool",
     "ToolRegistry",
-    "HTTPSearchBackend",
-    "ToolHTTPProxy",
-    "default_network_registry",
-    "make_fetch_tool",
-    "make_search_tool",
     "MAGIC",
     "PROTOCOL_VERSION",
     "AgentToolCall",

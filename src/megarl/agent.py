@@ -38,9 +38,17 @@ from .contracts import (
 )
 from .controller import Controller, ControllerConfig, Prompt, Trainer
 from .async_controller import AsyncController, AsyncControllerConfig
+from .env import (
+    EnvBackend,
+    ForkableEnvBackend,
+    MCPEnvBackend,
+    ToolRegistryEnv,
+    default_observation_renderer,
+    truncate_observation,
+)
 from .observability import Telemetry
 from .rollout import RolloutError, RolloutService
-from .tools import ParsedToolCall, ToolError, ToolRegistry, ToolResult, UnknownTool
+from .tools import ParsedToolCall, ToolError, ToolResult
 
 
 class Finish(str, enum.Enum):
@@ -131,6 +139,7 @@ class AgentConfig:
     turn_discount: float = 1.0
     session_affinity: bool = True
     fork_threshold: int = 1024
+    tool_response_truncate_side: str = "right"
 
     def validate(self) -> None:
         if self.max_turns < 1 or self.max_new_tokens_per_turn < 1:
@@ -141,6 +150,47 @@ class AgentConfig:
             raise ValueError("turn_discount must be in (0, 1]")
         if self.tool_format not in ("auto", "json", "xml"):
             raise ValueError("tool_format must be auto, json or xml")
+        if self.tool_response_truncate_side not in ("right", "left", "middle"):
+            raise ValueError("tool_response_truncate_side must be right, left or middle")
+
+
+def deduplicate_shared_prefix_masks(
+    trajectories: Sequence[AgentTrajectory],
+) -> list[AgentTrajectory]:
+    """Ensure every assistant turn in a shared-prefix tree trains at most once.
+
+    Adapted from slime's ``MessageNode.response_trained`` invariant: when
+    multiple sibling trajectories fork from a common assistant turn prefix, the
+    first sibling retains ``loss_mask=1`` for that span and later siblings emit
+    it as ``loss_mask=0`` conditioning context.
+    """
+    seen_turns: set[tuple[tuple[int, ...], tuple[int, ...]]] = set()
+    output: list[AgentTrajectory] = []
+    for traj in trajectories:
+        mask = list(traj.loss_mask)
+        ids = traj.token_ids
+        roles = traj.token_roles
+        turn_ids = traj.turn_ids
+        n = len(ids)
+        i = 0
+        while i < n:
+            if roles[i] != 1:
+                i += 1
+                continue
+            turn_id = turn_ids[i]
+            j = i + 1
+            while j < n and roles[j] == 1 and turn_ids[j] == turn_id:
+                j += 1
+            if any(mask[k] == 1 for k in range(i, j)):
+                key = (tuple(ids[:i]), tuple(ids[i:j]))
+                if key in seen_turns:
+                    for k in range(i, j):
+                        mask[k] = 0
+                else:
+                    seen_turns.add(key)
+            i = j
+        output.append(dataclasses.replace(traj, loss_mask=mask))
+    return output
 
 
 def discounted_step_rewards(
@@ -185,8 +235,8 @@ class AgentLoop:
         self,
         rollout: RolloutService,
         tokenizer: Any,
-        registry: ToolRegistry | None = None,
         *,
+        env: EnvBackend | None = None,
         config: AgentConfig | None = None,
         telemetry: Telemetry | None = None,
         version_provider: Callable[[], int] | None = None,
@@ -201,26 +251,19 @@ class AgentLoop:
         config.validate()
         self.rollout = rollout
         self.tokenizer = tokenizer
-        self.registry = registry
+        self.env: EnvBackend | None = env
         self.config = config
         self.telemetry = telemetry
         self.version_provider = version_provider or (lambda: 0)
         self.prompt_provider = prompt_provider
-        self.observation_renderer = observation_renderer or self._default_observation
+        self.observation_renderer = observation_renderer or default_observation_renderer
         self.validate = validate
 
     @staticmethod
     def _default_observation(
         calls: Sequence[ParsedToolCall], results: Sequence[Any]
     ) -> str:
-        parts: list[str] = []
-        for call, result in zip(calls, results):
-            status = "ok" if result.ok else f"error: {result.error}"
-            parts.append(
-                f'<tool_result call_id="{call.id}" name="{call.name}" '
-                f'status="{status}">\n{result.content}\n</tool_result>'
-            )
-        return "\n".join(parts)
+        return default_observation_renderer(calls, results)
 
     def _emit(self, event: str, **fields: Any) -> None:
         if self.telemetry is not None:
@@ -233,6 +276,8 @@ class AgentLoop:
         request_id: int | None = None,
         policy_version: int | None = None,
         reward_fn: Callable[[AgentTrajectory], Any] | None = None,
+        env: EnvBackend | None = None,
+        tool_selection: Sequence[str] | None = None,
     ) -> AgentTrajectory:
         """Execute one episode. Reward is optional here; the controller scores
         trajectories when ``reward_fn`` is left to :func:`score_group`."""
@@ -247,11 +292,24 @@ class AgentLoop:
         version = int(
             policy_version if policy_version is not None else self.version_provider()
         )
+        active_env = env if env is not None else self.env
+        allowed_tools = set(tool_selection) if tool_selection is not None else None
         started = time.monotonic()
+        generate_secs = 0.0
+        env_secs = 0.0
 
         # Full-sequence provenance arrays.
         context = prompt_ids[:]
         prompt_len = len(prompt_ids)
+        if active_env is not None:
+            env_t0 = time.monotonic()
+            reset_res = active_env.reset(prompt_ids, request_id=rid)
+            env_secs += time.monotonic() - env_t0
+            if reset_res.observation:
+                init_ids = self.tokenizer.encode(reset_res.observation)
+                if init_ids:
+                    context.extend(init_ids)
+                    prompt_len = len(context)
         roles = [0] * prompt_len
         turns = [0] * prompt_len
         train = [0] * prompt_len
@@ -265,6 +323,7 @@ class AgentLoop:
 
         records: list[TurnRecord] = []
         calls_log: list[AgentToolCall] = []
+        env_step_rewards: list[float] = []
         finish = Finish.STOP
 
         for turn in range(self.config.max_turns):
@@ -340,7 +399,9 @@ class AgentLoop:
                 sampling=SamplingParams(1.0, 1.0, 0, None, True, 0),
                 session_id=rid if self.config.session_affinity else None,
             )
+            gen_t0 = time.monotonic()
             generated = list(self.rollout.generate(request))
+            generate_secs += time.monotonic() - gen_t0
             if len(generated) != 1:
                 raise RolloutError(
                     f"agent turn {turn}: expected 1 trajectory, got {len(generated)}"
@@ -415,10 +476,49 @@ class AgentLoop:
                 tokens=len(output),
                 tool_calls=len(parsed),
             )
-            if not parsed:
+            is_tool_only_env = active_env is None or isinstance(
+                active_env, (ToolRegistryEnv, MCPEnvBackend)
+            )
+            if not parsed and is_tool_only_env:
                 finish = Finish.STOP
                 break
-            if self.registry is None:
+            if parsed and allowed_tools is not None:
+                disallowed = [call.name for call in parsed if call.name not in allowed_tools]
+                if disallowed:
+                    err = f"tool(s) not allowed in this episode: {', '.join(disallowed)}"
+                    self._emit("agent_tool_error", request_id=rid, turn=turn, error=err)
+                    if self.config.strict:
+                        finish = Finish.TOOL_ERROR
+                        break
+                    results = [
+                        ToolResult(call.id, call.name, False, "", err, 0) for call in parsed
+                    ]
+                    observation = self.observation_renderer(parsed, results)
+                    obs_text = truncate_observation(
+                        observation,
+                        self.config.max_tool_result_chars,
+                        side=self.config.tool_response_truncate_side,
+                    )
+                    obs_ids = self.tokenizer.encode(obs_text)
+                    if len(obs_ids) > self.config.max_tool_result_chars:
+                        obs_ids = (
+                            obs_ids[-self.config.max_tool_result_chars :]
+                            if self.config.tool_response_truncate_side == "left"
+                            else obs_ids[: self.config.max_tool_result_chars]
+                        )
+                    if obs_ids:
+                        context.extend(obs_ids)
+                        roles.extend([2] * len(obs_ids))
+                        turns.extend([turn + 1] * len(obs_ids))
+                        train.extend([0] * len(obs_ids))
+                        logps.extend([0.0] * len(obs_ids))
+                        versions.extend([0] * len(obs_ids))
+                        if has_sampling:
+                            sampling.extend([0.0] * len(obs_ids))
+                        if has_top:
+                            tops.extend([[] for _ in obs_ids])
+                    continue
+            if active_env is None:
                 self._emit("agent_tool_error", request_id=rid, turn=turn, error="no tool registry")
                 if self.config.strict:
                     finish = Finish.TOOL_ERROR
@@ -427,22 +527,28 @@ class AgentLoop:
                     ToolResult(call.id, call.name, False, "", "no tool registry", 0)
                     for call in parsed
                 ]
+                observation = self.observation_renderer(parsed, results)
+                step_done = False
+                step_truncated = False
+                step_error = ""
             else:
-                try:
-                    results = self.registry.execute(parsed)
-                except (UnknownTool, ToolError, ValueError) as exc:
-                    # Validation is all-or-nothing: nothing executed, so no
-                    # tokens from an invalid tool turn enter the trajectory.
+                env_t0 = time.monotonic()
+                step_result = active_env.step(text, parsed_calls=parsed, turn=turn)
+                env_secs += time.monotonic() - env_t0
+                results = list(step_result.tool_results)
+                observation = step_result.observation
+                step_done = bool(step_result.done)
+                step_truncated = bool(step_result.truncated)
+                step_error = step_result.error
+                if step_result.reward is not None:
+                    env_step_rewards.append(float(step_result.reward))
+                if step_error:
                     self._emit(
-                        "agent_tool_error", request_id=rid, turn=turn, error=str(exc)
+                        "agent_tool_error", request_id=rid, turn=turn, error=step_error
                     )
-                    if self.config.strict:
+                    if self.config.strict or not observation:
                         finish = Finish.TOOL_ERROR
                         break
-                    results = [
-                        ToolResult(call.id, call.name, False, "", str(exc), 0)
-                        for call in parsed
-                    ]
             for call, result in zip(parsed, results):
                 calls_log.append(
                     AgentToolCall(
@@ -454,10 +560,18 @@ class AgentLoop:
                         elapsed_ms=int(result.elapsed_ms),
                     )
                 )
-            observation = self.observation_renderer(parsed, results)
-            obs_ids = self.tokenizer.encode(observation)
+            obs_text = truncate_observation(
+                observation,
+                self.config.max_tool_result_chars,
+                side=self.config.tool_response_truncate_side,
+            )
+            obs_ids = self.tokenizer.encode(obs_text) if obs_text else []
             if len(obs_ids) > self.config.max_tool_result_chars:
-                obs_ids = obs_ids[: self.config.max_tool_result_chars]
+                obs_ids = (
+                    obs_ids[-self.config.max_tool_result_chars :]
+                    if self.config.tool_response_truncate_side == "left"
+                    else obs_ids[: self.config.max_tool_result_chars]
+                )
             if obs_ids:
                 context.extend(obs_ids)
                 roles.extend([2] * len(obs_ids))
@@ -476,6 +590,12 @@ class AgentLoop:
                 tokens=len(obs_ids),
                 failures=sum(not r.ok for r in results),
             )
+            if step_truncated:
+                finish = Finish.MAX_TURNS
+                break
+            if step_done:
+                finish = Finish.STOP
+                break
         else:
             finish = Finish.MAX_TURNS
 
@@ -510,6 +630,12 @@ class AgentLoop:
             trajectory = dataclasses.replace(
                 trajectory, reward=terminal, step_rewards=steps
             )
+        elif env_step_rewards:
+            trajectory = dataclasses.replace(
+                trajectory,
+                reward=float(sum(env_step_rewards)),
+                step_rewards=list(env_step_rewards),
+            )
         if self.validate:
             contracts.validate(trajectory)  # Rust-side invariant check
         self._emit(
@@ -520,13 +646,15 @@ class AgentLoop:
             trainable_tokens=sum(train),
             total_tokens=len(context),
             wall_ms=int((time.monotonic() - started) * 1000),
+            generate_ms=int(generate_secs * 1000),
+            env_ms=int(env_secs * 1000),
         )
         return trajectory
 
     def close(self) -> None:
-        """Release the tool registry's worker threads."""
-        if self.registry is not None:
-            self.registry.close()
+        """Release the environment backend (and its worker threads/sessions)."""
+        if self.env is not None:
+            self.env.close()
 
     def __enter__(self) -> AgentLoop:
         return self
@@ -545,11 +673,22 @@ class AgentRollout:
     sees response-aligned versions, exactly as for single-turn trajectories.
     """
 
-    def __init__(self, loop: AgentLoop, *, max_workers: int = 1) -> None:
+    def __init__(
+        self,
+        loop: AgentLoop,
+        *,
+        max_workers: int = 1,
+        env_factory: Callable[[], EnvBackend] | None = None,
+        fork_from: ForkableEnvBackend | None = None,
+    ) -> None:
         if max_workers < 1:
             raise ValueError("max_workers must be >= 1")
+        if env_factory is not None and fork_from is not None:
+            raise ValueError("specify at most one of 'env_factory' or 'fork_from'")
         self.loop = loop
         self.max_workers = max_workers
+        self.env_factory = env_factory
+        self.fork_from = fork_from
         self._pool: ThreadPoolExecutor | None = None
         self._pool_lock = threading.Lock()
 
@@ -566,15 +705,29 @@ class AgentRollout:
 
     def generate(self, request: RolloutRequest) -> Iterator[AgentRecord]:
         n = max(1, request.n)
+        snapshot_id = self.fork_from.snapshot() if self.fork_from is not None else None
 
         def episode() -> AgentRecord:
-            return AgentRecord(
-                self.loop.run(
-                    Prompt(request.request_id, list(request.prompt_token_ids)),
-                    request_id=request.request_id,
-                    policy_version=request.policy_version,
+            episode_env: EnvBackend | None = None
+            owns_env = False
+            try:
+                if self.fork_from is not None:
+                    episode_env = self.fork_from.fork(snapshot_id)
+                    owns_env = True
+                elif self.env_factory is not None:
+                    episode_env = self.env_factory()
+                    owns_env = True
+                return AgentRecord(
+                    self.loop.run(
+                        Prompt(request.request_id, list(request.prompt_token_ids)),
+                        request_id=request.request_id,
+                        policy_version=request.policy_version,
+                        env=episode_env,
+                    )
                 )
-            )
+            finally:
+                if owns_env and episode_env is not None:
+                    episode_env.close()
 
         pool = self._executor() if n > 1 else None
         if pool is None:
@@ -617,7 +770,9 @@ class AgenticController(Controller):
         tokenizer: Any,
         reward_fn: Callable[[AgentTrajectory], float],
         trainer: Trainer,
-        registry: ToolRegistry | None = None,
+        env: EnvBackend | None = None,
+        env_factory: Callable[[], EnvBackend] | None = None,
+        fork_from: ForkableEnvBackend | None = None,
         agent_config: AgentConfig | None = None,
         telemetry: Telemetry | None = None,
         weight_path: str | None = None,
@@ -627,12 +782,17 @@ class AgenticController(Controller):
         loop = AgentLoop(
             rollout,
             tokenizer,
-            registry,
+            env=env,
             config=agent_config,
             telemetry=telemetry,
             **loop_kwargs,
         )
-        agent_rollout = AgentRollout(loop, max_workers=max_workers)
+        agent_rollout = AgentRollout(
+            loop,
+            max_workers=max_workers,
+            env_factory=env_factory,
+            fork_from=fork_from,
+        )
         super().__init__(
             config,
             rollout=agent_rollout,
@@ -666,7 +826,9 @@ class AsyncAgenticController(AsyncController):
         tokenizer: Any,
         reward_fn: Callable[[AgentTrajectory], float],
         trainer: Trainer,
-        registry: ToolRegistry | None = None,
+        env: EnvBackend | None = None,
+        env_factory: Callable[[], EnvBackend] | None = None,
+        fork_from: ForkableEnvBackend | None = None,
         agent_config: AgentConfig | None = None,
         telemetry: Telemetry | None = None,
         weight_path: str | None = None,
@@ -676,12 +838,17 @@ class AsyncAgenticController(AsyncController):
         loop = AgentLoop(
             rollout,
             tokenizer,
-            registry,
+            env=env,
             config=agent_config,
             telemetry=telemetry,
             **loop_kwargs,
         )
-        agent_rollout = AgentRollout(loop, max_workers=max_workers)
+        agent_rollout = AgentRollout(
+            loop,
+            max_workers=max_workers,
+            env_factory=env_factory,
+            fork_from=fork_from,
+        )
         super().__init__(
             config,
             rollout=agent_rollout,

@@ -3,9 +3,8 @@ name = "megarl-reward"
 version = "0.1.0"
 edition = "2021"
 license = "Apache-2.0"
-description = "Production verifiers: math equivalence, sandboxed code execution, domain routing and a bounded reward pool"
+description = "Lightweight math equivalence verification, domain routing and a bounded reward pool (code execution delegates to external sandboxes such as AgentENV/E2B)"
 
 [dependencies]
-libc = "0.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

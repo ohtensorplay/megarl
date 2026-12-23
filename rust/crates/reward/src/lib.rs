@@ -1,23 +1,16 @@
-//! Production reward verification for megaRL.
+//! Lightweight reward verification for megaRL.
 //!
 //! Math answers are checked by symbolic normalization plus numeric evaluation
-//! at deterministic sample points; code is executed in a resource-limited
-//! process group; both are dispatched through a bounded pool with retries.
+//! at deterministic sample points; generic answers use exact match; both are
+//! dispatched through a bounded pool with retries. Untrusted code execution
+//! and benchmark grading belong to external sandbox services (AgentENV / E2B /
+//! SandboxFusion / Harbor), matching the architecture of verl and slime.
 
-pub mod graders;
 pub mod math;
 pub mod pool;
-pub mod sandbox;
-pub mod seccomp;
 
-pub use graders::{
-    grade_benchmark, grade_benchmark_json, Benchmark, BenchmarkSpec, CompareMode, GradeResult,
-    TestCase,
-};
 pub use math::{extract_answer, math_equivalent, normalize_answer, numeric_value, verify_math};
 pub use pool::{
-    route_domain, verify_batch_json, verify_one, Domain, VerifyOutcome, VerifyPool, VerifyRequest,
-    PoolStats,
+    route_domain, verify_batch_json, verify_one, Domain, PoolStats, VerifyOutcome, VerifyPool,
+    VerifyRequest,
 };
-pub use sandbox::{run_sandboxed, SandboxConfig, SandboxError, SandboxResult};
-pub use seccomp::{FirejailMode, SeccompFilter, SeccompMode};

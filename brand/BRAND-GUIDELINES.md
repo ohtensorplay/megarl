@@ -6,10 +6,10 @@ Concept proposal, not official. The independent MegaRL repository and supported 
 - TensorPlay: https://tensorplay.org/ — transparent deep learning framework.
 - MEGA Hub: https://mega.tensorplay.cn/ — models, datasets and AI services.
 - Organization: https://github.com/ohtensorplay — public repository list, no independent MegaRL repository located in this research pass.
-- MegaLM v0.1: sibling concept supplied in the previous design round.
+- MegaInfer v0.1: sibling concept supplied in the previous design round.
 
 ## Identity
-- Name: **MegaRL** (proposed capitalization; consistent with MegaLM).
+- Name: **MegaRL** (proposed capitalization; consistent with MegaInfer).
 - Endorsement: **by TensorPlay**.
 - Tagline: **Learning in motion.**
 - Category: reinforcement learning infrastructure (provisional).
@@ -25,7 +25,7 @@ Concept proposal, not official. The independent MegaRL repository and supported 
 | Snow White | #F5F8FA | main text |
 | Muted Steel | #AABFC7 | secondary text |
 
-MegaLM and MegaRL share typography, palette, and endorsement, but the former uses a directional token stream and the latter a feedback loop. On white use the dedicated darker-color variant or monochrome. Avoid gradient fills on the mark. Use Inter Display for headings and Inter for body text. Wordmark lettering is converted to vector paths to avoid font dependencies. Fonts are not bundled.
+MegaInfer and MegaRL share typography, palette, and endorsement, but the former uses a directional token stream and the latter a feedback loop. On white use the dedicated darker-color variant or monochrome. Avoid gradient fills on the mark. Use Inter Display for headings and Inter for body text. Wordmark lettering is converted to vector paths to avoid font dependencies. Fonts are not bundled.
 
 ## Usage
 Use the dark lockup on #07131B, light lockup on white, and monochrome for print. Keep clear space of approximately 20% of symbol width; use the icon for small applications (32 px recommended; favicon simplified by presentation). Do not stretch the mark, recolor its parts arbitrarily, or claim official endorsement before approval.

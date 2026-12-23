@@ -26,17 +26,13 @@ use megarl_transport::{
 use std::time::Duration;
 
 use megarl_reward::{
-    extract_answer as rb_extract_answer, grade_benchmark_json as rb_grade_benchmark_json,
-    math_equivalent as rb_math_equivalent, normalize_answer as rb_normalize_answer,
-    run_sandboxed as rb_run_sandboxed, verify_batch_json as rb_verify_batch_json,
-    verify_math as rb_verify_math, FirejailMode, SandboxConfig, SeccompMode,
+    extract_answer as rb_extract_answer, math_equivalent as rb_math_equivalent,
+    normalize_answer as rb_normalize_answer, verify_batch_json as rb_verify_batch_json,
+    verify_math as rb_verify_math,
 };
-use megarl_reward::seccomp::{find_firejail, sandbox_label};
 use megarl_agent::{
     parse_tool_calls as rb_parse_tool_calls, validate_arguments as rb_validate_arguments,
 };
-use megarl_nettools::{http_fetch as rb_http_fetch, FetchRequest as RbFetchRequest};
-use std::sync::OnceLock;
 
 fn protocol_err(e: ProtocolError) -> PyErr {
     PyValueError::new_err(e.to_string())
@@ -404,15 +400,6 @@ fn verify_batch_json(requests_json: &str, workers: usize, max_retries: u32) -> P
         .map_err(|e| PyValueError::new_err(format!("invalid verify batch: {e}")))
 }
 
-/// Grade a candidate solution against a benchmark spec (HumanEval / MBPP /
-/// APPS / custom). Input and result are JSON: the spec carries test cases and
-/// the result carries a fractional reward plus per-test outcomes.
-#[pyfunction]
-fn grade_benchmark_json(spec_json: &str, candidate: &str) -> PyResult<String> {
-    rb_grade_benchmark_json(spec_json, candidate)
-        .map_err(|e| PyValueError::new_err(format!("invalid benchmark spec: {e}")))
-}
-
 // ---------------------------------------------------------------------------
 // Agentic tool parsing (implemented in megarl-agent)
 // ---------------------------------------------------------------------------
@@ -432,116 +419,6 @@ fn parse_tool_calls(text: &str, format: &str) -> PyResult<String> {
 fn validate_tool_arguments(schema_json: &str, arguments_json: &str) -> PyResult<()> {
     rb_validate_arguments(schema_json, arguments_json)
         .map_err(|e| PyValueError::new_err(e.to_string()))
-}
-
-fn net_runtime() -> &'static tokio::runtime::Runtime {
-    static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
-    RUNTIME.get_or_init(|| {
-        tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .thread_name("megarl-nettools")
-            .build()
-            .expect("nettools runtime")
-    })
-}
-
-/// Hardened HTTP request for the network tool layer. The config and result are
-/// JSON so the Python adapter stays thin; all policy checks live in Rust. The
-/// GIL is released while the request is in flight.
-#[pyfunction]
-fn http_request_json(py: Python<'_>, config_json: &str) -> PyResult<String> {
-    let request: RbFetchRequest = serde_json::from_str(config_json)
-        .map_err(|e| PyValueError::new_err(format!("invalid HTTP config: {e}")))?;
-    let outcome = py.allow_threads(|| net_runtime().block_on(rb_http_fetch(request)));
-    let value = match outcome {
-        Ok(response) => serde_json::json!({"ok": true, "response": response}),
-        Err(error) => serde_json::json!({"ok": false, "error": error}),
-    };
-    serde_json::to_string(&value)
-        .map_err(|e| PyValueError::new_err(format!("HTTP result serialization failed: {e}")))
-}
-
-#[derive(serde::Deserialize)]
-struct PySandboxRequest {
-    command: String,
-    #[serde(default)]
-    args: Vec<String>,
-    #[serde(default)]
-    stdin: String,
-    #[serde(default = "default_timeout_ms")]
-    timeout_ms: u64,
-    #[serde(default = "default_memory_mb")]
-    memory_mb: u64,
-    #[serde(default = "default_max_output_bytes")]
-    max_output_bytes: usize,
-    #[serde(default)]
-    seccomp: SeccompMode,
-    #[serde(default)]
-    firejail: FirejailMode,
-    #[serde(default)]
-    firejail_profile: Option<String>,
-    #[serde(default)]
-    firejail_bin: Option<String>,
-}
-
-fn default_timeout_ms() -> u64 {
-    5_000
-}
-fn default_memory_mb() -> u64 {
-    512
-}
-fn default_max_output_bytes() -> usize {
-    1 << 20
-}
-
-/// Run a command under RLIMIT_AS/CPU/FSIZE and a hard wall-clock deadline.
-#[pyfunction]
-fn run_sandboxed_json(config_json: &str) -> PyResult<String> {
-    let request: PySandboxRequest = serde_json::from_str(config_json)
-        .map_err(|e| PyValueError::new_err(format!("invalid sandbox config: {e}")))?;
-    let config = SandboxConfig {
-        timeout_ms: request.timeout_ms,
-        memory_mb: request.memory_mb,
-        max_output_bytes: request.max_output_bytes,
-        seccomp: request.seccomp,
-        firejail: request.firejail,
-        firejail_profile: request.firejail_profile,
-        firejail_bin: request.firejail_bin,
-        ..SandboxConfig::default()
-    };
-    let result = rb_run_sandboxed(
-        &request.command,
-        &request.args,
-        request.stdin.as_bytes(),
-        &config,
-    )
-    .map_err(|e| PyValueError::new_err(e.to_string()))?;
-    let json = serde_json::json!({
-        "exit_code": result.exit_code,
-        "signal": result.signal,
-        "stdout": String::from_utf8_lossy(&result.stdout),
-        "stderr": String::from_utf8_lossy(&result.stderr),
-        "timed_out": result.timed_out,
-        "output_truncated": result.output_truncated,
-        "elapsed_ms": result.elapsed_ms,
-        "sandbox": result.sandbox,
-        "succeeded": result.succeeded(),
-    })
-    .to_string();
-    Ok(json)
-}
-
-/// Describe the sandbox profile active in this process, for operator checks.
-#[pyfunction]
-fn sandbox_profile() -> String {
-    let defaults = SandboxConfig::default();
-    serde_json::json!({
-        "seccomp": defaults.seccomp.as_str(),
-        "firejail": defaults.firejail.as_str(),
-        "firejail_available": find_firejail(None).is_some(),
-        "effective_label": sandbox_label(find_firejail(None).is_some(), defaults.seccomp),
-    })
-    .to_string()
 }
 
 // ---------------------------------------------------------------------------
@@ -745,11 +622,7 @@ fn megarl_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(math_equivalent, m)?)?;
     m.add_function(wrap_pyfunction!(verify_math, m)?)?;
     m.add_function(wrap_pyfunction!(verify_batch_json, m)?)?;
-    m.add_function(wrap_pyfunction!(grade_benchmark_json, m)?)?;
-    m.add_function(wrap_pyfunction!(run_sandboxed_json, m)?)?;
-    m.add_function(wrap_pyfunction!(sandbox_profile, m)?)?;
     m.add_function(wrap_pyfunction!(parse_tool_calls, m)?)?;
     m.add_function(wrap_pyfunction!(validate_tool_arguments, m)?)?;
-    m.add_function(wrap_pyfunction!(http_request_json, m)?)?;
     Ok(())
 }

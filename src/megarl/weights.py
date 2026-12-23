@@ -37,35 +37,19 @@ class TensorState:
     data: bytes
 
 
-# Canonical digest domain shared with megaLM's live parameter identity.  The
-# trainer and rollout must hash the same (name, shape, dtype, bytes) framing
-# so a delta's advertised digest verifies against the resident parameters.
-_PARAMETER_DIGEST_DOMAIN = b"megalm-parameter-digest-v1"
-
-
-def _update_digest_str(hasher, value: str) -> None:
-    encoded = value.encode("utf-8")
-    hasher.update(struct.pack("<Q", len(encoded)))
-    hasher.update(encoded)
+from megainfer.contracts.digest import (
+    PARAMETER_DIGEST_DOMAIN as _PARAMETER_DIGEST_DOMAIN,
+    hash_named_tensor_bytes as _hash_named_tensor_bytes,
+)
 
 
 def parameter_digest_for_tensors(tensors: dict[str, TensorState]) -> str:
-    """Hash named tensor states in the same canonical form as megaLM."""
+    """Hash named tensor states using the shared ``megainfer.contracts.digest`` SSOT."""
 
-    hasher = hashlib.sha256()
-    hasher.update(_PARAMETER_DIGEST_DOMAIN)
-    for name in sorted(tensors):
-        state = tensors[name]
-        _update_digest_str(hasher, str(name))
-        shape = tuple(int(dim) for dim in state.shape)
-        hasher.update(struct.pack("<Q", len(shape)))
-        for dim in shape:
-            hasher.update(struct.pack("<q", dim))
-        _update_digest_str(hasher, str(state.dtype))
-        data = state.data
-        hasher.update(struct.pack("<Q", len(data)))
-        hasher.update(data)
-    return hasher.hexdigest()
+    return _hash_named_tensor_bytes(
+        (str(name), state.shape, str(state.dtype), state.data)
+        for name, state in tensors.items()
+    )
 
 
 def snapshot_from_named_tensors(named_tensors, version: int = 0) -> WeightSnapshot:
@@ -105,13 +89,48 @@ def snapshot_from_named_tensors(named_tensors, version: int = 0) -> WeightSnapsh
     return WeightSnapshot.from_tensors(tensors, version=version)
 
 
-def snapshot_from_model(model, version: int = 0) -> WeightSnapshot:
-    """Capture a model's named parameters into a canonical in-memory snapshot."""
+def snapshot_from_model(
+    model, version: int = 0, *, canonical_hf: bool = True
+) -> WeightSnapshot:
+    """Capture a model's named parameters into a canonical in-memory snapshot.
 
+    When ``canonical_hf`` is true (default) and the model exposes
+    ``hf_named_tensors()`` or ``hf_state_dict()`` (as next-generation
+    ``megaTrain`` models do), canonical HuggingFace tensor names are captured
+    so trainer and rollout align with zero model-specific key translation.
+    """
+
+    if canonical_hf:
+        hf_named = getattr(model, "hf_named_tensors", None)
+        if callable(hf_named):
+            return snapshot_from_named_tensors(hf_named(), version=version)
+        hf_state = getattr(model, "hf_state_dict", None)
+        if callable(hf_state):
+            return snapshot_from_named_tensors(hf_state(), version=version)
     named = getattr(model, "named_parameters", None)
     if named is None:
         raise TypeError("model must expose named_parameters()")
     return snapshot_from_named_tensors(named(), version=version)
+
+
+def changed_tensor_names(
+    previous: WeightSnapshot, current: WeightSnapshot
+) -> tuple[str, ...]:
+    """Return sorted tensor names whose raw payload bytes changed."""
+
+    if set(previous.tensors) != set(current.tensors):
+        raise ValueError("weight snapshots have different tensor sets")
+    changed: list[str] = []
+    for name in sorted(current.tensors):
+        prev_state = previous.tensors[name]
+        curr_state = current.tensors[name]
+        if (
+            prev_state.shape != curr_state.shape
+            or prev_state.dtype != curr_state.dtype
+            or prev_state.data != curr_state.data
+        ):
+            changed.append(name)
+    return tuple(changed)
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -585,7 +604,7 @@ def apply_weight_delta_to_rollout(
 ):
     """Apply a sparse :class:`WeightDelta` to a live rollout in place.
 
-    The delta is passed through as-is: megaLM's delta normalizer understands
+    The delta is passed through as-is: megaInfer's delta normalizer understands
     both mappings and objects exposing ``changes``/``name``/``ranges``.  The
     advertised digest is always forwarded so the engine verifies the resident
     parameters unless the trainer opts into the trusted-digest fast path.
@@ -691,6 +710,119 @@ class DeltaWeightSync:
                 "digest": delta.digest,
                 "changed_bytes": delta.changed_bytes,
                 "changed_tensors": len(delta.changes),
+            }
+        )
+        return payload
+
+
+class TensorWeightSync:
+    """Decoupled in-memory tensor sync over canonical HF source names.
+
+    Unlike byte-offset delta sync (which couples trainer parameter names to the
+    rollout engine's internal packed storage), :class:`TensorWeightSync` talks
+    strictly in canonical HuggingFace source names via
+    ``rollout.update_weights_from_tensors(..., partial=...)``.  This works with
+    any ``megaInfer`` model — including Kern-style ``manifest.json`` packages with
+    packed QKV/gate_up/MoE weights — with zero disk staging and pointer-stable
+    in-place updates.
+    """
+
+    def __init__(
+        self,
+        *,
+        baseline: WeightSnapshot | None = None,
+        sparse: bool = True,
+        compute_digest: bool = True,
+        abort_inflight: bool = False,
+    ) -> None:
+        self.baseline = baseline
+        self.sparse = sparse
+        self.compute_digest = compute_digest
+        self.abort_inflight = abort_inflight
+        self.last_changed_names: tuple[str, ...] = ()
+
+    def capture(self, model, version: int = 0) -> WeightSnapshot:
+        """Record the baseline snapshot before training steps."""
+
+        self.baseline = snapshot_from_model(model, version)
+        return self.baseline
+
+    def _live_named_tensors(self, model) -> dict | None:
+        hf_named = getattr(model, "hf_named_tensors", None)
+        if callable(hf_named):
+            return dict(hf_named())
+        hf_state = getattr(model, "hf_state_dict", None)
+        if callable(hf_state):
+            return dict(hf_state())
+        return None
+
+    def sync(
+        self,
+        rollout,
+        trainer_or_model,
+        version: int,
+        *,
+        snapshot: WeightSnapshot | None = None,
+    ) -> dict:
+        model = getattr(trainer_or_model, "policy", None)
+        if model is None:
+            model = getattr(trainer_or_model, "model", trainer_or_model)
+        current = (
+            snapshot
+            if snapshot is not None
+            else snapshot_from_model(model, version)
+        )
+        partial = False
+        if self.baseline is not None and self.sparse:
+            names = changed_tensor_names(self.baseline, current)
+            if not names:
+                self.baseline = current
+                self.last_changed_names = ()
+                return {
+                    "ok": True,
+                    "noop": True,
+                    "partial": True,
+                    "version": version,
+                    "digest": current.digest,
+                    "changed_tensors": 0,
+                    "changed_bytes": 0,
+                }
+            partial = len(names) < len(current.tensors)
+        else:
+            names = tuple(sorted(current.tensors))
+
+        live = None if snapshot is not None else self._live_named_tensors(model)
+        if live is not None and all(name in live for name in names):
+            tensors = {name: live[name] for name in names}
+        else:
+            selected = {name: current.tensors[name] for name in names}
+            tensors = tensor_states_to_tensors(selected)
+
+        changed_bytes = sum(len(current.tensors[name].data) for name in names)
+        if self.abort_inflight:
+            abort = getattr(rollout, "abort_inflight", None)
+            if abort is not None:
+                abort()
+        update = getattr(rollout, "update_weights_from_tensors", None)
+        if update is None:
+            raise TypeError("rollout does not support update_weights_from_tensors")
+        result = update(
+            tensors,
+            partial=partial,
+            compute_digest=self.compute_digest,
+        )
+        payload = dict(result) if isinstance(result, dict) else {"ok": True}
+        engine_digest = payload.get("digest")
+        self.baseline = current
+        self.last_changed_names = names
+        payload.update(
+            {
+                "version": version,
+                "digest": engine_digest or current.digest,
+                "snapshot_digest": current.digest,
+                "partial": partial,
+                "changed_tensors": len(names),
+                "changed_bytes": changed_bytes,
             }
         )
         return payload

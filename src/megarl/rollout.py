@@ -5,7 +5,7 @@ Contract: a rollout service emits `TrajectoryRecord`s whose `logprobs` are the
 `policy_versions` are stamped per token. The latter is what makes partial
 rollout and in-flight weight updates mathematically usable.
 
-megaLM's embedded `Engine` is the default backend. We consume `Engine.step()`
+megaInfer's embedded `Engine` is the default backend. We consume `Engine.step()`
 events directly: `generate_chat`/`run_until_complete` drop logprobs, and
 speculative decoding cannot supply them, so both are deliberately avoided.
 """
@@ -30,6 +30,31 @@ class RolloutService(Protocol):
     def reload_weights(self, path: str, expected_digest: str | None = None) -> None: ...
 
 
+_FINISH_REASON_CODES = {
+    "stop": 0,
+    "eos": 0,
+    "length": 1,
+    "cancelled": 2,
+    "rejected": 3,
+    "error": 4,
+}
+
+
+def _encode_finish_reason(reason) -> int:
+    if reason is None:
+        return 0
+    raw = getattr(reason, "value", reason)
+    if isinstance(raw, int):
+        return raw
+    text = str(raw).strip().lower()
+    if text in _FINISH_REASON_CODES:
+        return _FINISH_REASON_CODES[text]
+    try:
+        return int(text)
+    except ValueError:
+        return 0
+
+
 class RolloutError(RuntimeError):
     pass
 
@@ -47,10 +72,17 @@ class EmbeddedRolloutConfig:
     enable_cuda_graph: bool = True
     weight_vmm: bool = False
     kv_vmm: bool = False
+    use_triton: bool | None = None
+    page_size: int = 16
+    max_cache_tokens: int | None = None
+    max_num_batched_tokens: int | None = None
+    prefill_chunk_size: int | None = None
+    mixed_prefill_chunk_size: int | None = None
+    min_runtime_memory_bytes: int | None = None
 
 
 class EmbeddedRollout:
-    """In-process rollout on megaLM's `Engine`.
+    """In-process rollout on megaInfer's `Engine`.
 
     `version_provider` is queried before each decode step, so a policy update
     that lands mid-generation is reflected in the token versions rather than
@@ -73,22 +105,41 @@ class EmbeddedRollout:
     def _ensure_engine(self):
         if self._engine is not None:
             return self._engine
-        from megalm.contracts.request import SamplingParams as MegaSamplingParams
-        from megalm.runtime.engine import Engine, EngineConfig
+        from megainfer.contracts.request import SamplingParams as MegaSamplingParams
+        from megainfer.runtime.engine import Engine, EngineConfig
 
-        cfg = EngineConfig(
-            model_path=self.config.model_path,
-            device=self.config.device,
-            dtype=self.config.dtype,
-            max_num_sequences=self.config.max_num_sequences,
-            max_model_len=self.config.max_model_len,
-            gpu_memory_utilization=self.config.gpu_memory_utilization,
-            enable_prefix_cache=self.config.enable_prefix_cache,
-            enable_cuda_graph=self.config.enable_cuda_graph,
-            weight_vmm=self.config.weight_vmm,
-            kv_vmm=self.config.kv_vmm,
-            speculative_mode="off",  # speculative completion has no logprobs
-        )
+        backend = self.config.device.split(":", 1)[0].strip().lower()
+        is_cuda = backend == "cuda"
+        use_triton = is_cuda if self.config.use_triton is None else self.config.use_triton
+        enable_cuda_graph = self.config.enable_cuda_graph and is_cuda
+
+        kwargs: dict = {
+            "model_path": self.config.model_path,
+            "device": self.config.device,
+            "dtype": self.config.dtype,
+            "max_num_sequences": self.config.max_num_sequences,
+            "max_model_len": self.config.max_model_len,
+            "gpu_memory_utilization": self.config.gpu_memory_utilization,
+            "enable_prefix_cache": self.config.enable_prefix_cache,
+            "enable_cuda_graph": enable_cuda_graph,
+            "use_triton": use_triton,
+            "page_size": self.config.page_size,
+            "weight_vmm": self.config.weight_vmm,
+            "kv_vmm": self.config.kv_vmm,
+            "speculative_mode": "off",  # speculative completion has no logprobs
+        }
+        for optional_key in (
+            "max_cache_tokens",
+            "max_num_batched_tokens",
+            "prefill_chunk_size",
+            "mixed_prefill_chunk_size",
+            "min_runtime_memory_bytes",
+        ):
+            val = getattr(self.config, optional_key)
+            if val is not None:
+                kwargs[optional_key] = val
+
+        cfg = EngineConfig(**kwargs)
         self._megasampling_cls = MegaSamplingParams
         self._engine = Engine(cfg)
         return self._engine
@@ -105,8 +156,7 @@ class EmbeddedRollout:
 
     def generate(self, request: RolloutRequest) -> Iterator[TrajectoryRecord]:
         max_new = min(request.max_new_tokens, self.config.max_new_tokens)
-        sampling = self._sampling(request.sampling)
-        # megaLM validates prefix_fingerprint as a SHA-256 hex digest; derive
+        # megaInfer validates prefix_fingerprint as a SHA-256 hex digest; derive
         # it from the prompt so n samples and repeat prompts share the prefix.
         fingerprint = hashlib.sha256(
             json.dumps(
@@ -118,6 +168,7 @@ class EmbeddedRollout:
         try:
             with self._engine_lock:
                 engine = self._ensure_engine()
+                sampling = self._sampling(request.sampling)
                 for i in range(max(1, request.n)):
                     rid = f"{request.request_id}:{i}"
                     engine.add_request(
@@ -188,10 +239,8 @@ class EmbeddedRollout:
                             top_logprobs=state["top_logprobs"],
                             policy_versions=state["versions"],
                             reward=None,  # filled by the reward layer
-                            finish_reason=int(
-                                getattr(event.finish_reason, "value", 0)
-                                if event.finish_reason is not None
-                                else 0
+                            finish_reason=_encode_finish_reason(
+                                event.finish_reason
                             ),
                             payload_handle=None,
                         )
@@ -201,6 +250,83 @@ class EmbeddedRollout:
         finally:
             with self._engine_lock:
                 self._active_requests.difference_update(pending.keys())
+
+    def generate_multimodal(
+        self,
+        messages,
+        *,
+        images=(),
+        videos=(),
+        audios=(),
+        max_new_tokens: int = 32,
+        temperature: float = 0.0,
+        top_p: float = 1.0,
+        request_id: str | None = None,
+    ) -> TrajectoryRecord:
+        """Run one multimodal (Image / Video / Audio) rollout through the live Engine."""
+
+        with self._engine_lock:
+            engine = self._ensure_engine()
+            sampling = self._sampling(
+                SamplingParams(
+                    temperature=temperature,
+                    top_p=top_p,
+                    top_k=0,
+                    seed=None,
+                    logprobs=True,
+                    top_logprobs=0,
+                )
+            )
+            rid = engine.add_multimodal_chat(
+                messages,
+                images=tuple(images),
+                videos=tuple(videos),
+                audios=tuple(audios),
+                max_new_tokens=max_new_tokens,
+                sampling=sampling,
+                request_id=request_id,
+            )
+            self._active_requests.add(rid)
+        token_ids: list[int] = []
+        logprobs: list[float] = []
+        versions: list[int] = []
+        finish_reason = "stop"
+        try:
+            while True:
+                with self._engine_lock:
+                    events = engine.step()
+                if not events:
+                    raise RolloutError("engine.step() produced no events for multimodal rollout")
+                done = False
+                for event in events:
+                    if event.request_id != rid:
+                        continue
+                    kind = str(getattr(event.kind, "value", event.kind))
+                    if kind == "token":
+                        toks = list(event.token_ids)
+                        lps = list(event.logprobs)
+                        token_ids.extend(toks)
+                        logprobs.extend(lps)
+                        versions.extend(self._version_provider() for _ in toks)
+                    elif kind == "terminal":
+                        finish_reason = _encode_finish_reason(event.finish_reason)
+                        done = True
+                if done:
+                    break
+        finally:
+            with self._engine_lock:
+                self._active_requests.discard(rid)
+        return TrajectoryRecord(
+            request_id=rid,
+            prompt_len=0,
+            token_ids=token_ids,
+            logprobs=logprobs,
+            top_logprobs=[],
+            policy_versions=versions,
+            reward=None,
+            finish_reason=finish_reason,
+            payload_handle=None,
+        )
 
     def abort_inflight(self) -> dict:
         """Cancel active generations so a weight update can apply immediately."""
@@ -235,7 +361,7 @@ class EmbeddedRollout:
     ) -> None:
         """Reload a full safetensors checkpoint in place.
 
-        megaLM returns a live parameter digest and verifies it against
+        megaInfer returns a live parameter digest and verifies it against
         ``expected_digest`` when supplied, preserving parameter addresses for
         captured graphs and invalidating/unmapping the VMM KV cache.
         """
@@ -264,6 +390,42 @@ class EmbeddedRollout:
                 partial=partial,
                 compute_digest=compute_digest,
             )
+
+    def update_weights_from_snapshot(
+        self,
+        snapshot,
+        *,
+        partial: bool = False,
+        compute_digest: bool = True,
+    ) -> dict:
+        """Apply a :class:`WeightSnapshot` directly into live engine memory."""
+        from .weights import tensor_states_to_tensors
+
+        tensors = tensor_states_to_tensors(snapshot)
+        return self.update_weights_from_tensors(
+            tensors,
+            partial=partial,
+            compute_digest=compute_digest,
+        )
+
+    @property
+    def weight_digest(self) -> str | None:
+        """Current live parameter digest reported by the engine, if loaded."""
+        with self._engine_lock:
+            if self._engine is None:
+                return None
+            return getattr(self._engine, "weight_digest", None)
+
+    def close(self) -> None:
+        """Release the underlying megaInfer Engine if initialized."""
+        with self._engine_lock:
+            engine = self._engine
+            self._engine = None
+            self._active_requests.clear()
+        if engine is not None:
+            close_fn = getattr(engine, "close", None)
+            if callable(close_fn):
+                close_fn()
 
     def apply_weight_deltas(
         self,

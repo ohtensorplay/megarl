@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
-from typing import Callable, Protocol, Sequence
+from typing import Any, Callable, Protocol, Sequence
 from urllib.request import Request, urlopen
 
 from . import megarl_rs as _native
@@ -55,92 +55,134 @@ class MathRuleReward:
 
 
 class CodeRuleReward:
-    """Code reward: candidate program runs in the Rust resource-limited sandbox.
+    """Code reward executed through an external :class:`SandboxExecutor`.
 
-    The verifier command receives the decoded candidate on stdin and decides
-    correctness by exit code. stdout/stderr are bounded and timeouts are hard.
+    megaRL does not embed a local code sandbox (matching verl and slime): pass
+    an ``E2BSandboxBackend`` (E2B / ``kvcache-ai/AgentENV``) or any custom
+    executor implementing ``run(...) -> SandboxResult``.
     """
 
     def __init__(
         self,
         render: Callable[[Sequence[int]], str],
         *,
-        command: str,
-        args: Sequence[str] = (),
+        sandbox: Any,
+        language: str = "python",
         timeout_ms: int = 5_000,
         memory_mb: int = 512,
-        max_output_bytes: int = 1 << 20,
-        seccomp: str = "blacklist",
-        firejail: str = "auto",
-        firejail_profile: str | None = None,
-        firejail_bin: str | None = None,
     ) -> None:
+        if sandbox is None:
+            raise ValueError(
+                "CodeRuleReward requires an external SandboxExecutor "
+                "(e.g. E2BSandboxBackend for E2B / AgentENV)"
+            )
         self.render = render
-        self.command = command
-        self.args = list(args)
+        self.sandbox = sandbox
+        self.language = language
         self.timeout_ms = timeout_ms
         self.memory_mb = memory_mb
-        self.max_output_bytes = max_output_bytes
-        self.seccomp = seccomp
-        self.firejail = firejail
-        self.firejail_profile = firejail_profile
-        self.firejail_bin = firejail_bin
 
     def run(self, text: str) -> dict:
-        config = json.dumps(
-            {
-                "command": self.command,
-                "args": self.args,
-                "stdin": text,
-                "timeout_ms": self.timeout_ms,
-                "memory_mb": self.memory_mb,
-                "max_output_bytes": self.max_output_bytes,
-                "seccomp": self.seccomp,
-                "firejail": self.firejail,
-                "firejail_profile": self.firejail_profile,
-                "firejail_bin": self.firejail_bin,
-            }
-        )
-        return json.loads(_native.run_sandboxed_json(config))
+        return self.sandbox.run(
+            text,
+            language=self.language,
+            timeout_ms=self.timeout_ms,
+            memory_mb=self.memory_mb,
+        ).to_dict()
 
     def __call__(self, record: TrajectoryRecord) -> float:
         return 1.0 if self.run(self.render(record.token_ids))["succeeded"] else 0.0
 
 
-def grade_benchmark(spec: dict, candidate: str) -> dict:
-    """Grade a candidate against a benchmark spec in the Rust sandbox.
-
-    `spec` matches the Rust ``BenchmarkSpec`` JSON shape (``benchmark``,
-    ``entry_point``, ``tests`` of ``{args, expected}``, optional ``mode``,
-    ``timeout_ms`` and ``memory_mb``). Optional sandbox keys ``seccomp``
-    (``off``/``blacklist``), ``firejail`` (``off``/``auto``/``required``),
-    ``firejail_profile`` and ``firejail_bin`` select the syscall-level layer.
-    The returned dict carries a fractional ``reward`` (passed / total),
-    ``per_test`` outcomes, the applied ``sandbox`` layer and an optional error.
-    All grading, sandboxing and per-test timeouts live in Rust.
-    """
-    return json.loads(_native.grade_benchmark_json(json.dumps(spec), candidate))
-
-
-def sandbox_profile() -> dict:
-    """Report the active seccomp/Firejail profile from the Rust extension."""
-    return json.loads(_native.sandbox_profile())
-
-
 class BenchmarkReward:
-    """`RewardFn` that scores trajectories with a domain-specific grader.
+    """`RewardFn` that scores trajectories via an external :class:`SandboxExecutor`.
 
-    HumanEval / MBPP compare the entry point's return value; APPS compares
-    stdout; custom specs choose explicitly. Rewards are fractional, so a
-    partially correct solution carries partial signal for GRPO.
+    HumanEval / MBPP compare the entry point's return value (JSON-normalized);
+    APPS / custom specs compare stdout. Rewards are fractional pass rates.
     """
 
-    def __init__(self, spec: dict, render: Callable[[Sequence[int]], str]) -> None:
+    def __init__(
+        self,
+        spec: dict,
+        render: Callable[[Sequence[int]], str],
+        *,
+        sandbox: Any,
+    ) -> None:
+        if sandbox is None:
+            raise ValueError(
+                "BenchmarkReward requires an external SandboxExecutor "
+                "(e.g. E2BSandboxBackend for E2B / AgentENV)"
+            )
         self.spec = spec
         self.render = render
+        self.sandbox = sandbox
+
+    def _grade_with_sandbox(self, candidate: str) -> dict:
+        tests = self.spec.get("tests") or []
+        if not tests:
+            return {"reward": 0.0, "per_test": [], "sandbox": getattr(self.sandbox, "layer", "external")}
+        mode = self.spec.get("mode")
+        if not mode:
+            bench = str(self.spec.get("benchmark", "")).lower().replace("-", "_")
+            mode = "return" if bench in ("human_eval", "humaneval", "mbpp") else "stdout"
+        entry_point = str(self.spec.get("entry_point", ""))
+        timeout_ms = int(self.spec.get("timeout_ms", 5_000))
+        memory_mb = int(self.spec.get("memory_mb", 512))
+        per_test: list[dict] = []
+        passed = 0
+        for case in tests:
+            args_json = json.dumps(case.get("args", []))
+            expected = str(case.get("expected", ""))
+            if mode == "return":
+                harness = (
+                    f"{candidate}\n"
+                    f"import json as _j\n"
+                    f"_res = {entry_point}(*_j.loads({args_json!r}))\n"
+                    f"print(_j.dumps(_res))\n"
+                )
+            else:
+                harness = (
+                    f"{candidate}\n"
+                )
+            res = self.sandbox.run(
+                harness,
+                language="python",
+                timeout_ms=timeout_ms,
+                memory_mb=memory_mb,
+                stdin="" if mode == "return" else args_json,
+            )
+            observed = res.stdout.strip()
+            expected_stripped = expected.strip()
+            if res.succeeded:
+                if mode == "return":
+                    try:
+                        ok = json.loads(observed) == json.loads(expected_stripped)
+                    except ValueError:
+                        ok = observed == expected_stripped
+                else:
+                    ok = observed == expected_stripped
+            else:
+                ok = False
+            if ok:
+                passed += 1
+            per_test.append(
+                {
+                    "ok": ok,
+                    "observed": observed,
+                    "expected": expected.strip(),
+                    "timed_out": res.timed_out,
+                    "stderr": res.stderr,
+                }
+            )
+        return {
+            "reward": passed / len(tests),
+            "per_test": per_test,
+            "sandbox": getattr(self.sandbox, "layer", "external"),
+        }
 
     def __call__(self, record: TrajectoryRecord) -> float:
-        return float(grade_benchmark(self.spec, self.render(record.token_ids))["reward"])
+        candidate = self.render(record.token_ids)
+        return float(self._grade_with_sandbox(candidate)["reward"])
 
 
 class RemoteReward:
@@ -158,8 +200,6 @@ class RemoteReward:
         domain: str = "math",
         answers: dict[int, str] | None = None,
         render: Callable[[Sequence[int]], str] | None = None,
-        command: str = "",
-        args: Sequence[str] = (),
         timeout: float = 10.0,
     ) -> None:
         self.url = url.rstrip("/")
@@ -167,8 +207,6 @@ class RemoteReward:
         self.domain = domain
         self.answers = answers or {}
         self.render = render
-        self.command = command
-        self.args = list(args)
         self.timeout = timeout
 
     def _headers(self) -> dict[str, str]:
@@ -187,10 +225,6 @@ class RemoteReward:
 
     def metrics(self) -> dict:
         return self._get("/metrics")
-
-    def sandbox_profile(self) -> dict:
-        """Active seccomp/Firejail profile of the remote verifier."""
-        return self._get("/sandbox/profile")
 
     def verify(self, requests: Sequence[dict]) -> tuple[list[RewardOutcome], dict]:
         request = Request(
@@ -217,16 +251,6 @@ class RemoteReward:
         ]
         return outcomes, payload["stats"]
 
-    def benchmark(self, spec: dict, candidate: str) -> dict:
-        """Grade a candidate via the service's `/bench/verify` endpoint."""
-        request = Request(
-            self.url + "/bench/verify",
-            data=json.dumps({"spec": spec, "candidate": candidate}).encode(),
-            headers=self._headers(),
-        )
-        with urlopen(request, timeout=self.timeout) as response:
-            return json.loads(response.read())["result"]
-
     def __call__(self, record: TrajectoryRecord) -> float:
         if self.render is None:
             raise ValueError("RemoteReward needs render to score a trajectory")
@@ -239,8 +263,6 @@ class RemoteReward:
             "response": self.render(record.token_ids),
             "expected": expected,
         }
-        if self.command:
-            request.update(command=self.command, args=self.args)
         outcomes, _ = self.verify([request])
         return outcomes[0].reward
 

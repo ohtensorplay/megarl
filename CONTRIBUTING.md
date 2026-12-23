@@ -67,7 +67,7 @@ cargo build --manifest-path rust/Cargo.toml -p megarl-rs --bin megarl-gateway
 | `src/megarl/contracts.py` | Authoritative Python mirror of the versioned MGRL wire contract |
 | `src/megarl/control.py` | Rust-backed staleness budget, version ledger and lease table |
 | `src/megarl/controller.py`, `async_controller.py` | Sync and fully asynchronous training loops |
-| `src/megarl/rollout.py`, `gateway.py`, `worker.py` | megaLM rollout adapter and Rust HTTP gateway |
+| `src/megarl/rollout.py`, `gateway.py`, `worker.py` | megaInfer rollout adapter and Rust HTTP gateway |
 | `src/megarl/weights.py`, `rdma.py`, `moe.py` | Delta weight fabric, RDMA transport, MoE shard conversion |
 | `src/megarl/reward.py`, `losses.py`, `batching.py` | Reward/verifier pool, GRPO loss, token-budget packing |
 | `src/megarl/observability.py`, `grafana/` | RL telemetry, metrics and dashboards |
