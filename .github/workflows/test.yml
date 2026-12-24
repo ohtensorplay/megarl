@@ -22,33 +22,66 @@ jobs:
     env:
       # TensorPlay dev wheels live on this index, not on PyPI.
       PIP_EXTRA_INDEX_URL: ${{ vars.PIP_EXTRA_INDEX_URL || secrets.PIP_EXTRA_INDEX_URL || 'https://download.tensorplay.cn/simple' }}
-      # Pin the CPU build: this job has no GPU and the +cu/+maca wheels ship a
-      # different libruntime_*.so and fail at import time.
-      TENSORPLAY_SPEC: ${{ vars.TENSORPLAY_SPEC || secrets.TENSORPLAY_SPEC || 'tensorplay==1.4.0.dev20261124+cpu' }}
-      # megaRL's trainer builds on the shared training core.
-      MEGATRAIN_SPEC: ${{ vars.MEGATRAIN_SPEC || secrets.MEGATRAIN_SPEC || 'megatrain>=0.1,<0.2' }}
+      # Optional override; when empty, the install step resolves the newest
+      # CPU wheel from PIP_EXTRA_INDEX_URL (nightly only retains one day).
+      TENSORPLAY_SPEC: ${{ vars.TENSORPLAY_SPEC || secrets.TENSORPLAY_SPEC || '' }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          path: megarl
+      - uses: actions/checkout@v4
+        with:
+          repository: ohtensorplay/tensorplay-observability
+          path: tensorplay-observability
+      - uses: actions/checkout@v4
+        with:
+          repository: ohtensorplay/megatrain
+          path: megatrain
+      - uses: actions/checkout@v4
+        with:
+          repository: ohtensorplay/megainfer
+          path: megainfer
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: rust
+          workspaces: megarl/rust
       - name: Install megaRL with test extras
         run: |
           python -m pip install --upgrade pip
-          python -m pip install --pre "$TENSORPLAY_SPEC"
-          python -m pip install --pre "$MEGATRAIN_SPEC"
-          python -m pip install -e ".[test]"
+          spec="$TENSORPLAY_SPEC"
+          if [ -z "$spec" ]; then
+            spec="$(python - <<'EOF'
+          import os, re, urllib.request
+          index = os.environ["PIP_EXTRA_INDEX_URL"].rstrip("/") + "/tensorplay/"
+          try:
+              html = urllib.request.urlopen(index, timeout=30).read().decode("utf-8", "ignore")
+              vers = sorted(set(re.findall(r"tensorplay-(1\.\d+\.0\.dev\d+)\+cpu-cp312-cp312-manylinux", html.replace("%2B", "+"))))
+              print(f"tensorplay=={vers[-1]}+cpu" if vers else "tensorplay==1.3.0")
+          except Exception:
+              print("tensorplay==1.3.0")
+          EOF
+          )"
+          fi
+          echo "Installing TensorPlay spec: $spec"
+          python -m pip install --pre "$spec"
+          python -m pip install -e ./tensorplay-observability
+          python -m pip install --no-deps -e ./megatrain
+          python -m pip install -e "./megarl[test]"
       # The gateway tests spawn the compiled Rust binary; maturin only builds
       # the Python extension, so build the binary explicitly.
       - name: Build Rust gateway binary
+        working-directory: megarl
         run: cargo build --manifest-path rust/Cargo.toml --locked -p megarl-rs --bin megarl-gateway
       - name: Build Rust reward router binary
+        working-directory: megarl
         run: cargo build --manifest-path rust/Cargo.toml --locked -p megarl-reward-service --bin megarl-reward-router
       - name: pytest
+        working-directory: megarl
+        env:
+          PYTHONPATH: ${{ github.workspace }}/megainfer/src
         run: python -m pytest tests -q
 
   rust:
@@ -57,6 +90,12 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
+        with:
+          path: megarl
+      - uses: actions/checkout@v4
+        with:
+          repository: ohtensorplay/tensorplay-observability
+          path: tensorplay-observability
       # Pin 3.13: PyO3 0.22's build script rejects the runner's Python 3.14.
       - uses: actions/setup-python@v5
         with:
@@ -64,6 +103,6 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: rust
+          workspaces: megarl/rust
       - name: cargo test
-        run: cargo test --manifest-path rust/Cargo.toml --locked
+        run: cargo test --manifest-path megarl/rust/Cargo.toml --locked
