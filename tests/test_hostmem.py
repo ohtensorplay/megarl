@@ -2,7 +2,8 @@
 
 import numpy as np
 import pytest
-import torch
+
+torch = pytest.importorskip("torch")
 
 from megarl.async_controller import PayloadQueue
 from megarl.contracts import TrajectoryRecord

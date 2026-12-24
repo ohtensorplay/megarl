@@ -16,9 +16,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
-import anyio
 import pytest
-import websockets
+
+anyio = pytest.importorskip("anyio")
+websockets = pytest.importorskip("websockets")
 
 from megarl.agent import (
     AgentConfig,
