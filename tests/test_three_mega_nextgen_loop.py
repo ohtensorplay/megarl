@@ -108,14 +108,12 @@ def _build_custom_manifest_package(root: Path, *, dtype: str = "bfloat16") -> Pa
     assert verified.manifest_digest == manifest.manifest_digest
 
     # Cross-language verification with Rust manifest verifier binary when present.
-    rust_bin = (
-        Path(__file__).resolve().parents[2]
-        / "megaInfer"
-        / "rust"
-        / "target"
-        / "debug"
-        / "megainfer-manifest-verify"
+    ws_root = Path(__file__).resolve().parents[2]
+    megainfer_root = next(
+        (p for p in (ws_root / "megaInfer", ws_root / "megainfer") if p.is_dir()),
+        ws_root / "megaInfer",
     )
+    rust_bin = megainfer_root / "rust" / "target" / "debug" / "megainfer-manifest-verify"
     if rust_bin.is_file():
         res = subprocess.run(
             [str(rust_bin), str(root)],
@@ -133,12 +131,20 @@ def _run_three_mega_closed_loop(tmp_path: Path, *, device: str, dtype_name: str)
 
     # 1. Prove megaTrain shares megainfer.contracts SSOT with zero serving-runtime imports.
     ws_root = Path(__file__).resolve().parents[2]
+    megainfer_root = next(
+        (p for p in (ws_root / "megaInfer", ws_root / "megainfer") if p.is_dir()),
+        ws_root / "megaInfer",
+    )
+    megatrain_root = next(
+        (p for p in (ws_root / "megaTrain", ws_root / "megatrain") if p.is_dir()),
+        ws_root / "megaTrain",
+    )
     env = dict(os.environ)
     env["PYTHONPATH"] = os.pathsep.join(
         (
             str(ws_root / "tensorplay-main"),
-            str(ws_root / "megaInfer" / "src"),
-            str(ws_root / "megaTrain" / "src"),
+            str(megainfer_root / "src"),
+            str(megatrain_root / "src"),
         )
     )
     iso = subprocess.run(

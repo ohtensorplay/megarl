@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 
+import pytest
 import tensorplay as tp
 from megainfer.contracts import NeuralOperatorGeometry, PhysicsWorldModelGeometry
 from megainfer.contracts.physics_modules import (
@@ -45,6 +46,8 @@ def test_verify_physics_field_bounds_conservation_and_objective():
 
 
 def test_physics_verifier_reward_with_neural_operator():
+    if not hasattr(tp.nn.functional, "physics_attention"):
+        pytest.skip("tensorplay.nn.functional.physics_attention not in installed wheel")
     tp.manual_seed(5)
     geom = NeuralOperatorGeometry(
         coord_dim=3,
@@ -93,6 +96,8 @@ def test_physics_verifier_reward_with_neural_operator():
 
 
 def test_physics_field_world_model_backend_snapshot_and_fork():
+    if not hasattr(tp.nn.functional, "physics_attention"):
+        pytest.skip("tensorplay.nn.functional.physics_attention not in installed wheel")
     tp.manual_seed(9)
     wm = PhysicsGroundedWorldModel(
         PhysicsWorldModelGeometry(
