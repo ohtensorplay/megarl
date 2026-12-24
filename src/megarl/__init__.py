@@ -71,6 +71,13 @@ from .embodied_env import (
     SimRPCEnvBackend,
     WorldModelEnvBackend,
 )
+from .physics_rl import (
+    PhysicsFieldWorldModelBackend,
+    PhysicsInvariantSpec,
+    PhysicsVerificationResult,
+    PhysicsVerifierReward,
+    verify_physics_field,
+)
 from .flow import (
     ActionFlowGenerator,
     ContextProvider,
@@ -551,6 +558,11 @@ __all__ = [
     "VersionLedger",
     "WeightUpdate",
     "WorldModelEnvBackend",
+    "PhysicsFieldWorldModelBackend",
+    "PhysicsInvariantSpec",
+    "PhysicsVerificationResult",
+    "PhysicsVerifierReward",
+    "verify_physics_field",
     "make_action_flow_step_fn",
     "collate_agrpo",
     "collate_dllm",
