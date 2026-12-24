@@ -41,7 +41,7 @@ jobs:
         with:
           repository: ohtensorplay/megainfer
           path: megainfer
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
       - uses: dtolnay/rust-toolchain@stable
@@ -97,7 +97,7 @@ jobs:
           repository: ohtensorplay/tensorplay-observability
           path: tensorplay-observability
       # Pin 3.13: PyO3 0.22's build script rejects the runner's Python 3.14.
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.13"
       - uses: dtolnay/rust-toolchain@stable
