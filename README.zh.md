@@ -64,7 +64,7 @@ RL 后训练的主要开销在编排和数据搬运——序列化、rank-0 全�
 | **张量与算子基础** | [TensorPlay](https://github.com/bluemoon-o2/TensorPlay) | 张量运行时、算子分发、内核、序列化、设备抽象 |
 | **编译后端**（可选） | [tensorplay-tensorrt](https://github.com/ohtensorplay/tensorplay-tensorrt) 等 | TensorPlay 的编译与后端加速 |
 
-TensorPlay 的 `PrivateUse1` 设备插件让 megaRL 无需重写控制面即可支持 MetaX / MLU / NPU（与 CUDA 并列）。
+TensorPlay 的树内后端（CUDA / ROCm / 沐曦 MetaX C550）与 `PrivateUse1` 设备插件（MLU / NPU / MUSA / GCU）让 megaRL 无需重写控制面即可覆盖异构加速器，并已在 ARM64 沐曦 C550 上端到端跑通 GRPO 全闭环（`MegaInfer` 采样 → 数学奖励验证 → `megaTrain` LoRA 更新）。
 
 ---
 

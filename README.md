@@ -72,8 +72,11 @@ semantics in Python.
 | **Tensor & kernel foundation** | [TensorPlay](https://github.com/bluemoon-o2/TensorPlay) | Tensor runtime, operator dispatch, kernels, serialization, device abstraction |
 | **Compiler backends** (optional) | [tensorplay-tensorrt](https://github.com/ohtensorplay/tensorplay-tensorrt) and others | Compilation and backend acceleration |
 
-TensorPlay's `PrivateUse1` device plugins let megaRL target MetaX / MLU / NPU
-alongside CUDA without rewriting the control plane.
+TensorPlay's in-tree backends (CUDA / ROCm / MetaX C550) and `PrivateUse1`
+device plugins (MLU / NPU / MUSA / GCU) let megaRL target heterogeneous
+accelerators without rewriting the control plane — verified end-to-end with
+closed-loop GRPO (`MegaInfer` rollout → math verifier → `megaTrain` LoRA
+update) on ARM64 MetaX C550.
 
 ---
 
