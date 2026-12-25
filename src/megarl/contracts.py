@@ -227,14 +227,9 @@ KINDS: dict[str, type] = {
 
 
 def _native():
-    try:
-        from . import megarl_rs
-    except ImportError as exc:  # pragma: no cover - depends on build state
-        raise RuntimeError(
-            "megarl native extension is missing; build it with "
-            "`maturin develop --manifest-path rust/Cargo.toml`"
-        ) from exc
-    return megarl_rs
+    from ._native import native
+
+    return native
 
 
 def encode(message: Any) -> bytes:

@@ -14,7 +14,7 @@ import threading
 import time
 from typing import Any
 
-from . import megarl_rs as native
+from ._native import native
 from .contracts import (
     LifecycleAck,
     LifecycleCommand,

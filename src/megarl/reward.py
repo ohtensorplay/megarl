@@ -13,7 +13,7 @@ import json
 from typing import Any, Callable, Protocol, Sequence
 from urllib.request import Request, urlopen
 
-from . import megarl_rs as _native
+from ._native import native as _native
 from .contracts import RewardOutcome, TrajectoryRecord
 
 

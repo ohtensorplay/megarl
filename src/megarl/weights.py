@@ -19,7 +19,7 @@ import struct
 from pathlib import Path
 from typing import Protocol, Sequence
 
-from . import megarl_rs as _native
+from ._native import native as _native
 from .contracts import TensorDescriptor, WeightUpdate
 
 FRAME_MAGIC = b"MGDP"

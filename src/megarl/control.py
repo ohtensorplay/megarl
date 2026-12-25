@@ -6,7 +6,7 @@ budget and a table of leases for out-of-band payload handles.
 
 from contextlib import contextmanager
 
-from . import megarl_rs as _native
+from ._native import native as _native
 
 StalenessBudget = _native.StalenessBudget
 VersionLedger = _native.VersionLedger

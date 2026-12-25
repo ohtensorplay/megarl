@@ -20,7 +20,7 @@ import time
 from concurrent.futures import Future, ThreadPoolExecutor, TimeoutError as FutureTimeout
 from typing import Any, Callable, Sequence
 
-from . import megarl_rs as _native
+from ._native import native as _native
 from .observability import Telemetry
 
 

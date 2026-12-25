@@ -18,7 +18,7 @@ import struct
 import threading
 from typing import Callable
 
-from . import megarl_rs as native
+from ._native import native
 from .weights import TensorState, WeightDelta, WeightSnapshot
 
 WriteSink = Callable[["RemoteWrite"], None]
