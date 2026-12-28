@@ -205,10 +205,16 @@ def test_trainer_backprops_and_updates_weights():
         p.grad is not None and float(p.grad.abs().sum().flatten()[0]) > 0
         for p in model.parameters()
     )
-    before = sum(float(p.detach().sum().flatten()[0]) for p in model.parameters())
+    before = [p.detach().clone() for p in model.parameters()]
     trainer.update(batch, [0.0], dry_run=False)
-    after = sum(float(p.detach().sum().flatten()[0]) for p in model.parameters())
-    assert before != after
+    after = [p.detach() for p in model.parameters()]
+    # Compare element-wise: signed parameter sums can cancel for
+    # zero-mean/symmetric gradient updates (stateless Adam sign steps),
+    # so a total-sum mismatch is not a reliable "weights changed" check.
+    assert any(
+        float((now - prev).abs().sum().flatten()[0]) > 0.0
+        for prev, now in zip(before, after, strict=True)
+    )
 
 
 def test_rollout_preserves_handles():
