@@ -88,23 +88,13 @@ TensorPlay 的树内后端（CUDA / ROCm / 沐曦 MetaX C550）与 `PrivateUse1`
 
 ## 🏗 架构
 
-```
-L5  Python DSL / 算法
-    GRPO / BNPO / Dr.GRPO / DAPO / PPO / CISPO / SAPO / LUSPO / VESPO
-    reverse_kl / OPD（k1/k2/k3 KL 估计器）在 losses.py + kl.py
-    DPO（sigmoid / IPO）在 dpo.py；advantages.py 提供 GAE 与 RLOO
-L4  控制面 (Rust, megarl-control)
-    版本化异步循环 · 陈旧度准入 · 暂停/恢复 · 租约
-L3  数据面 (Rust, megarl-transport)
-    类型化 TrajectoryRecord 帧 · shm / RDMA · 零拷贝
-L2  执行后端
-    Rollout (MegaInfer engine / gateway) | Trainer (megaTrain 内核 + TensorPlay FSDP/stax) | Reward
-L1  权重织物
-    增量生成 · CUDA IPC / NCCL / shm / fs / RDMA · 版本握手
-L0  底座
-    TensorPlay p10 / tpx / stax + MegaInfer + 设备插件
-    (CUDA / MetaX / MLU / NPU / Vulkan / MPS)
-```
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./docs/images/architecture/megarl-arch-zh-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="./docs/images/architecture/megarl-arch-zh-light.png">
+    <img src="./docs/images/architecture/megarl-arch-zh-light.png" alt="megaRL 异步强化学习架构" width="100%">
+  </picture>
+</p>
 
 权威设计基线（含设计理由与上游参考的已知缺口）见 [devdocs/architecture.md](devdocs/architecture.md)。
 

@@ -186,3 +186,92 @@ def test_ppo_value_loss_requires_and_uses_critic():
     loss.backward()
     assert "value_loss" in diag and "returns_mean" in diag
     assert values.grad is not None and float(values.grad.abs().sum()) > 0
+
+
+def test_dr_grpo_clamps_extreme_log_ratio_and_kl_without_spikes():
+    # Extreme old_logprobs (-40) + negative advantage previously caused exp(+38)
+    # overflow / 23146+ loss spikes on truncated rollouts.
+    tensors, logits = tensors_and_logits(old_logprobs=[[-40.0] * 3, [-40.0] * 2])
+    ref_lp = tp.full_like(tensors.old_logprobs, 25.0)
+    loss_k3, diag_k3 = policy_loss(
+        logits,
+        tensors,
+        ADVANTAGES,
+        loss_type="dr_grpo",
+        delta=3.0,
+        log_ratio_clip=5.0,
+        kl_coef=0.025,
+        kl_type="k3",
+        entropy_coef=0.001,
+        ref_logprobs=ref_lp,
+        max_completion_length=3,
+    )
+    assert math.isfinite(float(loss_k3.detach()))
+    assert abs(float(loss_k3.detach())) < 20.0
+    assert float(diag_k3["mean_ratio"].detach()) <= 3.0 + 1e-5
+    assert math.isfinite(float(diag_k3["kl"].detach()))
+    loss_k3.backward()
+    assert logits.grad is not None and bool(tp.isfinite(logits.grad).all())
+
+    # Even without delta, log_ratio_clip prevents inf/NaN and huge spikes.
+    _, logits2 = tensors_and_logits(old_logprobs=[[-100.0] * 3, [-100.0] * 2])
+    loss_no_delta, _ = policy_loss(
+        logits2,
+        tensors,
+        ADVANTAGES,
+        loss_type="dr_grpo",
+        log_ratio_clip=5.0,
+        kl_coef=0.025,
+        kl_type="low_var_kl",
+        ref_logprobs=ref_lp,
+        max_completion_length=3,
+    )
+    assert math.isfinite(float(loss_no_delta.detach()))
+    assert abs(float(loss_no_delta.detach())) < 200.0
+    loss_no_delta.backward()
+    assert logits2.grad is not None and bool(tp.isfinite(logits2.grad).all())
+
+
+def test_dr_grpo_degenerate_empty_mask_and_bf16_logits():
+    tensors, _ = tensors_and_logits()
+    logits_bf16 = tp.randn(
+        (tensors.input_ids.shape[0], tensors.input_ids.shape[1], 8),
+        dtype=tp.bfloat16,
+        requires_grad=True,
+    )
+    loss_bf16, diag_bf16 = policy_loss(
+        logits_bf16,
+        tensors,
+        ADVANTAGES,
+        loss_type="dr_grpo",
+        entropy_coef=0.001,
+        kl_coef=0.02,
+        kl_type="low_var_kl",
+    )
+    assert math.isfinite(float(loss_bf16.detach()))
+    assert math.isfinite(float(diag_bf16["entropy"].detach()))
+    loss_bf16.backward()
+    assert logits_bf16.grad is not None and bool(tp.isfinite(logits_bf16.grad).all())
+
+    # All-zero extra_mask (degenerate/all-stale batch) with extreme/NaN old_logprobs.
+    logits_zero = tp.zeros(
+        (tensors.input_ids.shape[0], tensors.input_ids.shape[1], 8),
+        dtype=tp.float32,
+        requires_grad=True,
+    )
+    bad_old = tp.full_like(tensors.old_logprobs, float("nan"))
+    zero_mask = tp.zeros_like(tensors.loss_mask)
+    loss_empty, _ = policy_loss(
+        logits_zero,
+        tensors,
+        ADVANTAGES,
+        loss_type="dr_grpo",
+        extra_mask=zero_mask,
+        old_logprobs=bad_old,
+        kl_coef=0.02,
+        entropy_coef=0.001,
+    )
+    assert math.isfinite(float(loss_empty.detach()))
+    assert math.isclose(float(loss_empty.detach()), 0.0, abs_tol=1e-6)
+    loss_empty.backward()
+    assert logits_zero.grad is not None and bool(tp.isfinite(logits_zero.grad).all())

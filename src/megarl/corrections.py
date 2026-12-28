@@ -36,7 +36,7 @@ def importance_correction(
         raise ValueError("clip_min must be <= clip_max")
     log_ratio = behavior_logprobs - sampling_logprobs
     finite = tp.isfinite(log_ratio)
-    log_ratio = tp.where(finite, log_ratio, tp.zeros_like(log_ratio))
+    log_ratio = tp.where(finite, log_ratio, tp.zeros_like(log_ratio)).clamp(-20.0, 20.0)
     raw = log_ratio.exp()
 
     if mode.startswith("token"):
@@ -46,7 +46,7 @@ def importance_correction(
             raise ValueError("sequence-level correction requires a token mask")
         keep = mask.to(raw.dtype)
         denom = keep.sum(-1, keepdim=True).clamp(min=1.0)
-        seq_log = (log_ratio * keep).sum(-1, keepdim=True) / denom
+        seq_log = ((log_ratio * keep).sum(-1, keepdim=True) / denom).clamp(-20.0, 20.0)
         scores = seq_log.exp()
 
     low = scores >= clip_min

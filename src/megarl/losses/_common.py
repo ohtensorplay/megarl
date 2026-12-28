@@ -80,12 +80,66 @@ class TensorBatch(CoreTensorBatch):
         self.teacher_logprobs: object | None = None
 
 
-def token_logprobs(logits, input_ids):
-    """Log-probability assigned to each target token, shape [B, L]."""
-    flat_logits = logits.reshape(-1, int(logits.shape[-1]))
-    return -F.cross_entropy(
-        flat_logits, input_ids.reshape(-1), reduction="none", ignore_index=-100
-    ).reshape(logits.shape[:-1])
+def token_logprobs(logits, input_ids, *, chunk_tokens: int = 256):
+    """Log-probability assigned to each target token, shape [B, L] in float32.
+
+    Computes cross-entropy in float32 (chunked over flattened tokens when
+    ``logits`` is low-precision) so BF16/FP16 models match FP32 rollout
+    logprobs without allocating a full-batch FP32 ``[B, L, V]`` tensor.
+    """
+    vocab = int(logits.shape[-1])
+    flat_logits = logits.reshape(-1, vocab)
+    flat_ids = input_ids.reshape(-1)
+    n_tok = int(flat_logits.shape[0])
+    if flat_logits.dtype == tp.float32 or n_tok <= chunk_tokens:
+        logits_f = flat_logits if flat_logits.dtype == tp.float32 else flat_logits.to(tp.float32)
+        return -F.cross_entropy(
+            logits_f, flat_ids, reduction="none", ignore_index=-100
+        ).reshape(logits.shape[:-1])
+    parts = [
+        -F.cross_entropy(
+            flat_logits[start : start + chunk_tokens].to(tp.float32),
+            flat_ids[start : start + chunk_tokens],
+            reduction="none",
+            ignore_index=-100,
+        )
+        for start in range(0, n_tok, chunk_tokens)
+    ]
+    return tp.cat(parts, dim=0).reshape(logits.shape[:-1])
+
+
+def token_logprobs_and_entropy(logits, input_ids, *, chunk_tokens: int = 256):
+    """Chunked float32 target log-probs and per-token entropy, both shape [B, L].
+
+    Avoids materializing multiple full-sequence ``[B, L, V]`` tensors when
+    ``entropy_coef > 0`` on large-vocabulary LLMs.
+    """
+    vocab = int(logits.shape[-1])
+    flat_logits = logits.reshape(-1, vocab)
+    flat_ids = input_ids.reshape(-1)
+    n_tok = int(flat_logits.shape[0])
+    lp_parts = []
+    ent_parts = []
+    step = max(1, int(chunk_tokens)) if n_tok > chunk_tokens else max(1, n_tok)
+    for start in range(0, n_tok, step):
+        stop = min(start + step, n_tok)
+        chunk = flat_logits[start:stop]
+        if chunk.dtype != tp.float32:
+            chunk = chunk.to(tp.float32)
+        ls = F.log_softmax(chunk, dim=-1)
+        lp_c = tp.gather(ls, -1, flat_ids[start:stop].unsqueeze(-1)).squeeze(-1)
+        probs_c = ls.exp()
+        # Guard 0 * -inf = NaN on masked/underflowed logits.
+        prod_c = tp.where(probs_c > 0.0, probs_c * ls, tp.zeros_like(ls))
+        ent_c = -prod_c.sum(-1)
+        lp_parts.append(lp_c)
+        ent_parts.append(ent_c)
+    if len(lp_parts) == 1:
+        return lp_parts[0].reshape(logits.shape[:-1]), ent_parts[0].reshape(logits.shape[:-1])
+    return (
+        tp.cat(lp_parts, dim=0).reshape(logits.shape[:-1]),
+        tp.cat(ent_parts, dim=0).reshape(logits.shape[:-1]),
+    )
 
 
 def masked_mean(x, mask, denom) -> Any:
@@ -145,6 +199,7 @@ class LossContext:
     _kl_type: str = "k3"
     _importance_sampling_level: str = "token"
     _supports_delta_clip: bool = False
+    log_ratio_clip: float = 5.0
 
     @property
     def row_mask_sum(self) -> Any:
@@ -158,7 +213,22 @@ class LossContext:
     def log_ratio(self) -> Any:
         val = self._log_ratio
         if val is None:
-            val = self.new_logprobs - self.old_logprobs
+            new_lp = (
+                self.new_logprobs
+                if self.new_logprobs.dtype == tp.float32
+                else self.new_logprobs.to(tp.float32)
+            )
+            old_lp = (
+                self.old_logprobs
+                if self.old_logprobs.dtype == tp.float32
+                else self.old_logprobs.to(tp.float32)
+            )
+            clip = float(self.log_ratio_clip)
+            min_clip = max(20.0, clip)
+            raw = tp.nan_to_num(
+                new_lp - old_lp, nan=0.0, posinf=clip, neginf=-min_clip
+            )
+            val = tp.where(self.mask > 0, raw, tp.zeros_like(raw))
             object.__setattr__(self, "_log_ratio", val)
         return val
 
@@ -173,7 +243,12 @@ class LossContext:
                     (self.log_ratio * self.mask).sum(-1)
                     / self.row_mask_sum.clamp(min=1.0)
                 ).unsqueeze(-1)
-            val = log_iw.exp()
+            clip = float(self.log_ratio_clip)
+            min_clip = max(20.0, clip)
+            safe_log_iw = tp.nan_to_num(
+                log_iw, nan=0.0, posinf=clip, neginf=-min_clip
+            ).clamp(-min_clip, clip)
+            val = safe_log_iw.exp()
             if self.delta is not None and self._supports_delta_clip:
                 val = val.clamp(max=self.delta)
             object.__setattr__(self, "_coef_1", val)
@@ -207,7 +282,10 @@ class LossContext:
                 if self._ref_logprobs is not None
                 else self.old_logprobs
             )
-            val = approx_kl(self.new_logprobs, ref, kl_type=self._kl_type)
+            zeros = tp.zeros_like(self.new_logprobs)
+            masked_new = tp.where(self.mask > 0, self.new_logprobs, zeros)
+            masked_ref = tp.where(self.mask > 0, ref, zeros)
+            val = approx_kl(masked_new, masked_ref, kl_type=self._kl_type)
             object.__setattr__(self, "_per_token_kl", val)
         return val
 

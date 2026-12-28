@@ -156,3 +156,137 @@ def test_controller_runs_a_real_trainer(tmp_path):
     assert result is not None and result.version == 1
     assert math.isfinite(result.trainer_metrics["train/loss"])
     assert (tmp_path / "version_1" / "manifest.json").exists()
+
+
+def test_micro_batch_size_bounds_forward_and_ref_batch_and_matches_full_batch():
+    def _varlen_batch():
+        records = [
+            TrajectoryRecord(
+                i + 1,
+                2,
+                [3, 4] + ([5] * (i % 3)),
+                [-2.0, -2.0] + ([-2.0] * (i % 3)),
+                [],
+                [0] * (2 + (i % 3)),
+                1.0 if i % 2 == 0 else -1.0,
+                0,
+                None,
+            )
+            for i in range(8)
+        ]
+        return collate([from_trajectory(r, [1, 2]) for r in records])
+
+    batch = _varlen_batch()
+    adv = [1.0, -1.0, 0.5, -0.5, 1.0, -1.0, 0.25, -0.25]
+
+    class RefSwapContext:
+        def __init__(self):
+            self.enters = 0
+            self.exits = 0
+            self.active = False
+
+        def __enter__(self):
+            self.enters += 1
+            self.active = True
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            self.exits += 1
+            self.active = False
+
+    def _run(mbs):
+        tp.manual_seed(42)
+        policy = TinyPolicy()
+        # Simulate an eval phase leaving policy in eval() before RL update.
+        policy.eval()
+        fwd_shapes = []
+        ref_shapes = []
+        ref_ctx = RefSwapContext()
+
+        def fwd(model, tensors):
+            assert model.training, "policy must be in train mode during update()"
+            fwd_shapes.append(tuple(int(d) for d in tensors.input_ids.shape))
+            return model(tensors.input_ids)
+
+        def ref_fwd(holder, tensors):
+            assert holder.active, "context-manager ref_model must be entered"
+            ref_shapes.append(tuple(int(d) for d in tensors.input_ids.shape))
+            return policy(tensors.input_ids)
+
+        cfg = TrainerConfig(
+            loss_type="dr_grpo",
+            micro_batch_size=mbs,
+            kl_coef=0.025,
+            kl_type="low_var_kl",
+            entropy_coef=0.001,
+            delta=3.0,
+            max_completion_length=6,
+        )
+        trainer = TensorPlayTrainer(
+            policy, cfg, forward_fn=fwd, ref_model=ref_ctx, ref_fn=ref_fwd
+        )
+        metrics = trainer.update(batch, adv, kl_coef=0.025, dry_run=True)
+        grads = [float(v) for v in policy.head.weight.grad.flatten().tolist()]
+        return metrics, grads, fwd_shapes, ref_shapes, ref_ctx
+
+    m_full, g_full, fwd_full, ref_full, _ = _run(None)
+    m_mb1, g_mb1, fwd_mb1, ref_mb1, ctx1 = _run(1)
+    m_mb2, g_mb2, fwd_mb2, ref_mb2, ctx2 = _run(2)
+
+    assert fwd_full == [(8, 6)] and ref_full == [(8, 6)]
+    assert len(fwd_mb1) == 8 and all(b == 1 for b, _ in fwd_mb1)
+    assert len(ref_mb1) == 8 and all(b == 1 for b, _ in ref_mb1)
+    # Trimming short sequences reduces sequence length below full batch max_len=6.
+    assert any(seq_l < 6 for _, seq_l in fwd_mb1)
+    assert ctx1.enters == 1 and ctx1.exits == 1
+    assert len(fwd_mb2) == 4 and all(b <= 2 for b, _ in fwd_mb2)
+    assert len(ref_mb2) == 4 and all(b <= 2 for b, _ in ref_mb2)
+    assert ctx2.enters == 1 and ctx2.exits == 1
+
+    assert math.isclose(m_full["train/loss"], m_mb1["train/loss"], abs_tol=1e-4)
+    assert math.isclose(m_full["train/loss"], m_mb2["train/loss"], abs_tol=1e-4)
+    assert max(abs(a - b) for a, b in zip(g_full, g_mb1)) < 1e-4
+    assert max(abs(a - b) for a, b in zip(g_full, g_mb2)) < 1e-4
+
+
+def test_controller_uses_generate_batch_when_available():
+    calls = []
+
+    class BatchedRollout:
+        def generate(self, request):
+            raise AssertionError("generate_batch should be used for >1 prompts")
+
+        def generate_batch(self, requests):
+            calls.append([r.request_id for r in requests])
+            return [
+                [
+                    TrajectoryRecord(
+                        req.request_id,
+                        len(req.prompt_token_ids),
+                        [3, 4 + i],
+                        [-0.2, -0.4],
+                        [],
+                        [req.policy_version] * 2,
+                        None,
+                        0,
+                        None,
+                    )
+                    for i in range(req.n)
+                ]
+                for req in requests
+            ]
+
+        def reload_weights(self, path, expected_digest=None):
+            pass
+
+    trainer = make_trainer(loss_type="dr_grpo", micro_batch_size=1)
+    controller = Controller(
+        ControllerConfig(group_size=2, consumer_batch_size=2, max_tokens_per_batch=128),
+        rollout=BatchedRollout(),
+        reward_fn=lambda record: 1.0 if record.token_ids[-1] % 2 else 0.0,
+        trainer=trainer,
+    )
+    res = controller.step([Prompt(10, [1, 2]), Prompt(20, [1, 2, 3])])
+    assert res is not None and res.groups == 2
+    assert calls == [[10, 20]]
+    assert math.isfinite(res.trainer_metrics["train/loss"])

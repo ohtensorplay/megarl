@@ -190,23 +190,13 @@ update) on ARM64 MetaX C550.
 
 ## 🏗 Architecture
 
-```
-L5  Python DSL / algorithms
-    GRPO / BNPO / Dr.GRPO / DAPO / PPO / CISPO / SAPO / LUSPO / VESPO
-    reverse_kl / OPD (k1/k2/k3 KL estimators) in losses.py + kl.py
-    DPO (sigmoid / IPO) in dpo.py; GAE + RLOO in advantages.py
-L4  Control plane (Rust, megarl-control)
-    versioned async loop · staleness admission · pause/resume · leases
-L3  Data plane (Rust, megarl-transport)
-    typed TrajectoryRecord frames · shm / RDMA · zero-copy
-L2  Execution backends
-    Rollout (MegaInfer engine / gateway) | Trainer (megaTrain core + TensorPlay FSDP/stax) | Reward
-L1  Weight fabric
-    delta generation · CUDA IPC / NCCL / shm / fs / RDMA · version handshake
-L0  Substrate
-    TensorPlay p10 / tpx / stax + MegaInfer + device plugins
-    (CUDA / MetaX / MLU / NPU / Vulkan / MPS)
-```
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./docs/images/architecture/megarl-arch-en-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="./docs/images/architecture/megarl-arch-en-light.png">
+    <img src="./docs/images/architecture/megarl-arch-en-light.png" alt="megaRL Async RL Post-Training Architecture" width="100%">
+  </picture>
+</p>
 
 The authoritative design baseline, including rationale and known gaps in the
 upstream references, is [devdocs/architecture.md](devdocs/architecture.md).

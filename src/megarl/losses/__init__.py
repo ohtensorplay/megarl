@@ -35,6 +35,7 @@ from ._common import (
     off_policy_mask,
     register_loss,
     token_logprobs,
+    token_logprobs_and_entropy,
 )
 
 # Register all built-in objective families on package import.
@@ -96,7 +97,15 @@ class _LazyPolicyDiagnostics(dict):
                 is_level = self._state[15]
                 delta = self._state[16]
                 supports_delta = self._state[17]
-                log_ratio = new_lp - old_lp
+                clip = float(self._state[18])
+                min_clip = max(20.0, clip)
+                raw_ratio = tp.nan_to_num(
+                    new_lp.to(tp.float32) - old_lp.to(tp.float32),
+                    nan=0.0,
+                    posinf=clip,
+                    neginf=-min_clip,
+                )
+                log_ratio = tp.where(mask > 0, raw_ratio, tp.zeros_like(raw_ratio))
                 if is_level == "token":
                     log_iw = log_ratio
                 else:
@@ -108,7 +117,7 @@ class _LazyPolicyDiagnostics(dict):
                     log_iw = (
                         (log_ratio * mask).sum(-1) / row_sum.clamp(min=1.0)
                     ).unsqueeze(-1)
-                coef_1 = log_iw.exp()
+                coef_1 = log_iw.clamp(-min_clip, clip).exp()
                 if delta is not None and supports_delta:
                     coef_1 = coef_1.clamp(max=delta)
             dr = coef_1 * is_ratio if is_ratio is not None else coef_1
@@ -135,6 +144,7 @@ class _LazyPolicyDiagnostics(dict):
             _is_level,
             _delta,
             _supports_delta,
+            _log_ratio_clip,
         ) = self._state
         denom = self._get_denom()
         if key == "mean_ratio":
@@ -145,11 +155,15 @@ class _LazyPolicyDiagnostics(dict):
                 ((dr > 1.0 + eps_high) | (dr < 1.0 - eps_low)).to(tp.float32) * mask
             ).sum() / denom
         if key == "kl":
-            pt_kl = (
-                kl_opt
-                if kl_opt is not None
-                else approx_kl(new_lp, ref, kl_type=kl_type)
-            )
+            if kl_opt is not None:
+                pt_kl = kl_opt
+            else:
+                zeros = tp.zeros_like(new_lp)
+                pt_kl = approx_kl(
+                    tp.where(mask > 0, new_lp, zeros),
+                    tp.where(mask > 0, ref, zeros),
+                    kl_type=kl_type,
+                )
             return masked_mean(pt_kl, mask, denom)
         if key == "mean_token_logprob":
             return masked_mean(new_lp, mask, denom)
@@ -261,6 +275,7 @@ def policy_loss(
     old_logprobs=None,
     ref_logprobs=None,
     kl_type: str = "k3",
+    log_ratio_clip: float = 5.0,
     **loss_options: Any,
 ) -> tuple[Any, dict[str, Any]]:
     """Compute ``(scalar loss, diagnostics dict of tensors)`` via the loss registry.
@@ -273,6 +288,8 @@ def policy_loss(
     spec = get_loss(loss_type)
     if importance_sampling_level not in ("token", "sequence"):
         raise ValueError("importance_sampling_level must be 'token' or 'sequence'")
+    if log_ratio_clip <= 0.0:
+        raise ValueError("log_ratio_clip must be > 0")
 
     high = (
         epsilon_high
@@ -284,13 +301,13 @@ def policy_loss(
         )
     )
 
+    log_softmax = None
+    entropy_tokens = None
     if entropy_coef:
-        log_softmax = F.log_softmax(logits, dim=-1)
-        new_logprobs = tp.gather(
-            log_softmax, -1, tensors.input_ids.unsqueeze(-1)
-        ).squeeze(-1)
+        new_logprobs, entropy_tokens = token_logprobs_and_entropy(
+            logits, tensors.input_ids
+        )
     else:
-        log_softmax = None
         new_logprobs = token_logprobs(logits, tensors.input_ids)
 
     mask = tensors.loss_mask
@@ -317,9 +334,15 @@ def policy_loss(
         )
 
     ref = ref_logprobs if ref_logprobs is not None else old
-    per_token_kl = (
-        approx_kl(new_logprobs, ref, kl_type=kl_type) if kl_coef != 0.0 else None
-    )
+    if kl_coef != 0.0:
+        zeros = tp.zeros_like(new_logprobs)
+        per_token_kl = approx_kl(
+            tp.where(mask > 0, new_logprobs, zeros),
+            tp.where(mask > 0, ref, zeros),
+            kl_type=kl_type,
+        )
+    else:
+        per_token_kl = None
     adv = as_token_advantages(advantages, new_logprobs)
 
     ctx = LossContext(
@@ -350,6 +373,7 @@ def policy_loss(
         _kl_type=kl_type,
         _importance_sampling_level=importance_sampling_level,
         _supports_delta_clip=spec.supports_delta_clip,
+        log_ratio_clip=float(log_ratio_clip),
     )
 
     loss, extra_diag = spec.fn(ctx)
@@ -359,9 +383,8 @@ def policy_loss(
         eager_diag.update(extra_diag)
 
     if entropy_coef:
-        assert log_softmax is not None
-        entropy = -(log_softmax.exp() * log_softmax).sum(-1)
-        entropy_mean = masked_mean(entropy, mask, ctx.denom)
+        assert entropy_tokens is not None
+        entropy_mean = masked_mean(entropy_tokens, mask, ctx.denom)
         loss = loss - entropy_coef * entropy_mean
         eager_diag["entropy"] = entropy_mean
         eager_diag["loss"] = loss
@@ -400,6 +423,7 @@ def policy_loss(
         importance_sampling_level,
         delta,
         spec.supports_delta_clip,
+        float(log_ratio_clip),
     )
     return loss, _LazyPolicyDiagnostics(eager_diag, pending_keys, state)
 

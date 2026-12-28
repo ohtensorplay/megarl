@@ -238,9 +238,8 @@ class Controller:
             top_logprobs=0,
         )
 
-        groups: list[list[TrajectoryRecord]] = []
-        for prompt in admitted:
-            request = RolloutRequest(
+        requests = [
+            RolloutRequest(
                 request_id=prompt.request_id,
                 policy_version=self.version,
                 prompt_token_ids=prompt.token_ids,
@@ -249,7 +248,16 @@ class Controller:
                 sampling=sampling,
                 session_id=None,
             )
-            records = list(self.rollout.generate(request))
+            for prompt in admitted
+        ]
+        gen_batch = getattr(self.rollout, "generate_batch", None)
+        if callable(gen_batch) and len(requests) > 1:
+            raw_groups = [list(g) for g in gen_batch(requests)]
+        else:
+            raw_groups = [list(self.rollout.generate(req)) for req in requests]
+
+        groups: list[list[TrajectoryRecord]] = []
+        for records in raw_groups:
             scored = score_group(records, self.reward_fn)
             for record in scored:
                 self.ledger.record(

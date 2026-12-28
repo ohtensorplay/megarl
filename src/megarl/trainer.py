@@ -36,7 +36,13 @@ from .advantages import gae_advantages, token_rewards
 from .batching import RLBatch
 from .dpo import DPO_LOSS_TYPES, dpo_loss, sequence_logps
 from .kl import KL_ESTIMATORS, approx_kl
-from .losses import LOSS_REGISTRY, TensorBatch, is_row_normalized, policy_loss
+from .losses import (
+    LOSS_REGISTRY,
+    TensorBatch,
+    is_row_normalized,
+    policy_loss,
+    token_logprobs as rl_token_logprobs,
+)
 from .stateless_adam import StatelessAdam
 
 
@@ -123,6 +129,12 @@ class TrainerConfig(CoreTrainerConfig):
     sequence_truncate | sequence_mask. None disables correction."""
     is_clip_min: float = 0.0
     is_clip_max: float = 3.0
+    micro_batch_size: int | None = None
+    """Maximum trajectories per forward/backward micro-batch (bounds peak VRAM
+    regardless of ``group_size * prompts_per_step``). ``None`` falls back to
+    ``gradient_accumulation_steps``."""
+    log_ratio_clip: float = 5.0
+    """Symmetric clamp applied to ``log(pi_new / pi_old)`` before ``exp()``."""
     # megaRL's historical default was 1e-6; keep it while inheriting the
     # core field so BaseTrainer still sees one config object.
     learning_rate: float = 1e-6
@@ -188,6 +200,10 @@ class TensorPlayTrainer(BaseTrainer):
         cfg = config or TrainerConfig()
         if cfg.gradient_accumulation_steps < 1:
             raise ValueError("gradient_accumulation_steps must be >= 1")
+        if cfg.micro_batch_size is not None and cfg.micro_batch_size < 1:
+            raise ValueError("micro_batch_size must be >= 1")
+        if cfg.log_ratio_clip <= 0.0:
+            raise ValueError("log_ratio_clip must be > 0")
         if cfg.loss_type not in LOSS_REGISTRY:
             raise ValueError(f"unknown loss_type: {cfg.loss_type}")
         if cfg.importance_sampling_level not in ("token", "sequence"):
@@ -298,6 +314,28 @@ class TensorPlayTrainer(BaseTrainer):
     def _slice_batch(self, batch: RLBatch, start: int, stop: int) -> RLBatch:
         return _slice_batch(batch, start, stop)
 
+    def _micro_spans(self, batch_size: int) -> list[tuple[int, int]]:
+        """Partition ``batch_size`` rows into VRAM-bounded micro-batch spans."""
+        if batch_size <= 0:
+            return []
+        cfg = self.config
+        if cfg.micro_batch_size is not None:
+            mbs = max(1, int(cfg.micro_batch_size))
+            n_by_mbs = (batch_size + mbs - 1) // mbs
+            n = max(n_by_mbs, min(cfg.gradient_accumulation_steps, batch_size))
+        else:
+            n = min(cfg.gradient_accumulation_steps, batch_size)
+        size = (batch_size + n - 1) // n
+        return [
+            (start, min(start + size, batch_size))
+            for start in range(0, batch_size, size)
+        ]
+
+    @staticmethod
+    def _logprobs(logits: Any, input_ids: Any) -> Any:
+        """Chunked float32 per-token log-probabilities from ``[B, L, vocab]``."""
+        return rl_token_logprobs(logits, input_ids)
+
     def _keep_tokens(self, batch: RLBatch) -> int:
         """Accumulation weight unit for one (micro)batch.
 
@@ -348,28 +386,92 @@ class TensorPlayTrainer(BaseTrainer):
     def _value_preds(self, tensors: TensorBatch) -> Any:
         return self.value_fn(self.value_model, tensors)
 
+    def _chunked_row_eval(
+        self,
+        batch: RLBatch,
+        spans: list[tuple[int, int]],
+        fn: Callable[[TensorBatch], Any],
+    ) -> Any:
+        """Run a frozen ``[B, L]`` forward micro-batch by micro-batch.
+
+        Prevents frozen ref/teacher/value passes from allocating full-batch
+        ``[B, L, vocab]`` logits when ``group_size * prompts_per_step`` is large.
+        """
+        device = self.config.device
+        if len(spans) <= 1:
+            micro_t = self.tensor_batch_cls(batch, device=device)
+            out = fn(micro_t)
+            del micro_t
+            return out
+        parts: list[Any] = []
+        full_len = int(batch.max_len)
+        can_trim = type(batch) is RLBatch
+        for start, stop in spans:
+            sub = (
+                _slice_batch_trimmed(batch, start, stop)
+                if can_trim
+                else self._slice_batch(batch, start, stop)
+            )
+            micro_t = self.tensor_batch_cls(sub, device=device)
+            chunk = fn(micro_t)
+            if chunk.dtype != tp.float32:
+                chunk = chunk.to(tp.float32)
+            cur_len = int(chunk.shape[1]) if len(chunk.shape) >= 2 else full_len
+            if len(chunk.shape) >= 2 and cur_len < full_len:
+                pad_shape = (int(chunk.shape[0]), full_len - cur_len) + tuple(
+                    int(d) for d in chunk.shape[2:]
+                )
+                chunk = tp.cat(
+                    [chunk, tp.zeros(pad_shape, dtype=chunk.dtype, device=chunk.device)],
+                    dim=1,
+                )
+            parts.append(chunk)
+            del micro_t, sub, chunk
+        return tp.cat(parts, dim=0)
+
     def _rl_aux(
-        self, batch: RLBatch, advantages: Any, *, kl_coef: float
-    ) -> tuple[dict, int, Any, Any]:
+        self,
+        batch: RLBatch,
+        advantages: Any,
+        *,
+        kl_coef: float,
+        spans: list[tuple[int, int]] | None = None,
+    ) -> tuple[dict, int, Any, Any, Any]:
         """Build the per-row tensors and scalars the RL objective needs.
 
         Returns ``(aux, global_tokens, old_logprobs, teacher_logprobs,
-        metric_mask)``. Frozen forwards run once for the whole batch, never per
-        microbatch, and every tensor is handed to ``train_step`` through ``aux``
-        so megaTrain slices it along with the rows.
+        metric_mask)``. Frozen forwards run micro-batched under ``no_grad`` so
+        peak VRAM stays strictly bounded by ``micro_batch_size``, and every
+        compact ``[B, L]`` tensor is handed to the training loop via ``aux``.
         """
         cfg = self.config
         device = cfg.device
+        eval_spans = spans if spans is not None else self._micro_spans(batch.size)
         tensors = self.tensor_batch_cls(batch, device=device)
         aux: dict[str, Any] = {}
         teacher_full = None
         if cfg.loss_type in ("reverse_kl", "opd") or cfg.opd_kl_coef > 0:
             with tp.no_grad():
-                teacher_full = self._teacher_logprobs(tensors)
+                teacher_full = self._chunked_row_eval(
+                    batch, eval_spans, self._teacher_logprobs
+                )
             aux["teacher_logprobs"] = teacher_full
         if (kl_coef or cfg.kl_coef) > 0 and self.ref_model is not None:
-            with tp.no_grad():
-                aux["ref_logprobs"] = self._ref_logprobs(tensors)
+            ref_is_cm = hasattr(self.ref_model, "__enter__") and hasattr(
+                self.ref_model, "__exit__"
+            )
+            ref_cm = self.ref_model if ref_is_cm else nullcontext()
+            was_training = bool(getattr(self.policy, "training", False))
+            if ref_is_cm and callable(getattr(self.policy, "eval", None)):
+                self.policy.eval()
+            try:
+                with ref_cm, tp.no_grad():
+                    aux["ref_logprobs"] = self._chunked_row_eval(
+                        batch, eval_spans, self._ref_logprobs
+                    )
+            finally:
+                if ref_is_cm and was_training and callable(getattr(self.policy, "train", None)):
+                    self.policy.train(True)
 
         old_full = None
         opd_bonus = None
@@ -394,7 +496,9 @@ class TensorPlayTrainer(BaseTrainer):
             # accumulation never backpropagates through a shared graph twice.
             gae_mask = metric_mask
             with tp.no_grad():
-                values_full = self._value_preds(tensors)
+                values_full = self._chunked_row_eval(
+                    batch, eval_spans, self._value_preds
+                )
             if tuple(values_full.shape) != tuple(gae_mask.shape):
                 raise ValueError("value_fn must return one value per token, shape [B, L]")
             bootstrap = tp.zeros((batch.size, 1), dtype=gae_mask.dtype, device=device)
@@ -423,6 +527,7 @@ class TensorPlayTrainer(BaseTrainer):
             if opd_bonus is not None:
                 adv_full = adv_full.unsqueeze(-1) + opd_bonus
             aux["advantages"] = adv_full
+        del tensors
         return aux, self._fresh_token_count(batch), old_full, teacher_full, metric_mask
 
     def _loss_kwargs(self, *, clip_ratio: float, kl_coef: float) -> dict[str, Any]:
@@ -460,6 +565,7 @@ class TensorPlayTrainer(BaseTrainer):
             "clip_value": cfg.clip_value,
             "kl_type": cfg.kl_type,
             "distill_kl_type": cfg.distill_kl_type,
+            "log_ratio_clip": cfg.log_ratio_clip,
         }
 
     def _rl_loss(self, logits, tensors: TensorBatch, *, advantages, **kwargs):
@@ -475,6 +581,161 @@ class TensorPlayTrainer(BaseTrainer):
                 raise ValueError("loss_type='ppo' requires per-token returns")
             kwargs["value_preds"] = self._value_preds(tensors)
         return policy_loss(logits, tensors, advantages, **kwargs)
+
+    def _microbatch_rl_step(
+        self,
+        batch: RLBatch,
+        *,
+        spans: list[tuple[int, int]],
+        loss_kwargs: dict[str, Any],
+        aux: dict[str, Any],
+        dry_run: bool = False,
+    ) -> dict[str, float]:
+        """Memory-bounded micro-batched gradient accumulation for RL batches.
+
+        Slices and trims each micro-batch to its true sequence length, releases
+        all per-microbatch logits and autograd references before launching the
+        next forward pass, and reproduces the exact full-batch loss/gradient
+        denominator via ``keep_i / total_keep`` weighting.
+        """
+        cfg = self.config
+        device = cfg.device
+        batch_size = int(batch.size)
+        full_len = int(batch.max_len)
+        single_micro = len(spans) == 1
+
+        can_trim = type(batch) is RLBatch
+        micros = (
+            [batch]
+            if single_micro
+            else [
+                _slice_batch_trimmed(batch, s, e)
+                if can_trim
+                else self._slice_batch(batch, s, e)
+                for s, e in spans
+            ]
+        )
+        total_keep = self._keep_tokens(batch)
+        micro_keeps = [self._keep_tokens(m) for m in micros]
+
+        kwargs = dict(loss_kwargs)
+        # Pin Dr.GRPO's fixed_length denominator to the pre-trim batch width
+        # when max_completion_length is unset so per-microbatch trimming is exact.
+        if (
+            cfg.loss_type == "dr_grpo"
+            and kwargs.get("max_completion_length") is None
+        ):
+            kwargs["max_completion_length"] = full_len
+
+        self.optimizer.zero_grad(set_to_none=True)
+        loss_acc = 0.0
+        diag_acc: dict[str, float] = {}
+        dev_cm = tp.cuda.device(device) if self._device_type == "cuda" else nullcontext()
+
+        for index, ((start, stop), micro, keep) in enumerate(
+            zip(spans, micros, micro_keeps)
+        ):
+            tensors = self.tensor_batch_cls(micro, device=device)
+            if self._amp_enabled:
+                with tp.amp.autocast(
+                    self._device_type, dtype=self._amp_dtype, enabled=True
+                ):
+                    logits = (
+                        self._compiled(tensors.input_ids)
+                        if self._compiled
+                        else self._forward(tensors)
+                    )
+            else:
+                logits = (
+                    self._compiled(tensors.input_ids)
+                    if self._compiled
+                    else self._forward(tensors)
+                )
+
+            fn_kwargs = dict(kwargs)
+            cur_len = int(micro.max_len)
+            for key, value in aux.items():
+                shape = getattr(value, "shape", None)
+                if shape is not None and len(shape) > 0 and int(shape[0]) == batch_size:
+                    sliced = value if single_micro else value[start:stop]
+                    if (
+                        len(shape) >= 2
+                        and int(shape[1]) == full_len
+                        and cur_len < full_len
+                    ):
+                        sliced = sliced[:, :cur_len]
+                    fn_kwargs[key] = sliced
+                else:
+                    fn_kwargs[key] = value
+
+            accumulation_cm = (
+                self._no_sync() if index < len(spans) - 1 else nullcontext()
+            )
+            weight = keep / max(total_keep, 1)
+            with dev_cm, accumulation_cm:
+                loss, diag = self._rl_loss(logits, tensors, **fn_kwargs)
+                weighted = loss if weight == 1.0 else loss * weight
+                (
+                    self.scaler.scale(weighted) if self._scaler_enabled else weighted
+                ).backward()
+
+            loss_val = float(
+                (loss.detach().flatten()[0].item())
+                if hasattr(loss, "detach")
+                else float(loss)
+            )
+            loss_acc += loss_val * weight
+            for key, value in diag.items():
+                v_f = float(
+                    (value.detach().flatten()[0].item())
+                    if hasattr(value, "detach")
+                    else float(value)
+                )
+                diag_acc[key] = diag_acc.get(key, 0.0) + v_f * weight
+
+            # Release logits, autograd graph & temporary batch tensors immediately
+            # before the next micro-batch forward starts.
+            del logits, loss, weighted, diag, tensors, fn_kwargs
+
+        if self._scaler_enabled:
+            self.scaler.unscale_(self.optimizer)
+        grad_norm = None
+        if cfg.max_grad_norm is not None:
+            grad_norm = tp.nn.utils.clip_grad_norm_(
+                [
+                    param
+                    for group in self.optimizer.param_groups
+                    for param in group["params"]
+                ],
+                cfg.max_grad_norm,
+            )
+        if not dry_run:
+            if self._scaler_enabled:
+                self.scaler.step(self.optimizer)
+                self.scaler.update()
+            else:
+                self.optimizer.step()
+            if self.scheduler is not None:
+                self.scheduler.step()
+            if self.ema is not None:
+                self.ema.update(self.policy)
+            self.optimizer.zero_grad(set_to_none=True)
+            self.step_count += 1
+
+        metrics: dict[str, float] = {
+            f"train/{key}": val for key, val in diag_acc.items()
+        }
+        metrics["train/loss"] = loss_acc
+        if grad_norm is not None:
+            metrics["train/grad_norm"] = float(
+                grad_norm.detach().flatten()[0].item()
+                if hasattr(grad_norm, "detach")
+                else float(grad_norm)
+            )
+        metrics["train/step"] = float(self.step_count)
+        if self._scaler_enabled:
+            metrics["train/scale"] = float(self.scaler.get_scale())
+        return metrics
 
     # -- training -------------------------------------------------------
     def update(
@@ -493,13 +754,19 @@ class TensorPlayTrainer(BaseTrainer):
         returns are computed here with GAE from the batch's sequence rewards and
         the configured value model, so ``advantages`` is ignored in that case.
         """
+        spans = self._micro_spans(batch.size)
         aux, global_tokens, old_full, teacher_full, metric_mask = self._rl_aux(
             batch, advantages, kl_coef=kl_coef
         )
+        # Ensure training mode is active so gradient checkpointing is never
+        # silently bypassed after an eval or colocated rollout phase.
+        train_fn = getattr(self.policy, "train", None)
+        if callable(train_fn):
+            train_fn(True)
         kwargs = self._loss_kwargs(clip_ratio=clip_ratio, kl_coef=kl_coef)
-        metrics = self.train_step(
+        metrics = self._microbatch_rl_step(
             batch,
-            loss_fn=self._rl_loss,
+            spans=spans,
             loss_kwargs=kwargs,
             aux=aux,
             dry_run=dry_run,
@@ -538,16 +805,18 @@ class TensorPlayTrainer(BaseTrainer):
                 f"chosen/rejected row mismatch: {chosen.size} vs {rejected.size}"
             )
         rows = chosen.size
-        n = min(cfg.gradient_accumulation_steps, rows)
-        size = (rows + n - 1) // n
-        spans = [(start, min(start + size, rows)) for start in range(0, rows, size)]
+        spans = self._micro_spans(rows)
 
         self.optimizer.zero_grad(set_to_none=True)
         loss_sum = 0.0
         diag_accum: dict[str, float] = {}
         for index, (start, stop) in enumerate(spans):
-            chosen_t = TensorBatch(_slice_batch(chosen, start, stop), device=device)
-            rejected_t = TensorBatch(_slice_batch(rejected, start, stop), device=device)
+            chosen_t = TensorBatch(
+                _slice_batch_trimmed(chosen, start, stop), device=device
+            )
+            rejected_t = TensorBatch(
+                _slice_batch_trimmed(rejected, start, stop), device=device
+            )
             with tp.amp.autocast(
                 self._device_type, dtype=self._amp_dtype, enabled=self._amp_enabled
             ):
@@ -605,6 +874,19 @@ class TensorPlayTrainer(BaseTrainer):
                 diag_accum[key] = diag_accum.get(key, 0.0) + float(
                     value.detach().flatten()[0]
                 ) * weight
+            del (
+                chosen_t,
+                rejected_t,
+                policy_chosen_logits,
+                policy_rejected_logits,
+                pc,
+                pr,
+                ref_chosen,
+                ref_rejected,
+                loss,
+                diag,
+                scaled,
+            )
         if self._scaler_enabled:
             self.scaler.unscale_(self.optimizer)
         if cfg.max_grad_norm is not None:
@@ -707,6 +989,48 @@ def _slice_batch(batch: RLBatch, start: int, stop: int) -> RLBatch:
         routed_experts=batch.routed_experts[start:stop],
         modality_mask=batch.modality_mask[start:stop],
         media_attachments=batch.media_attachments[start:stop],
+    )
+
+
+def _slice_batch_trimmed(batch: RLBatch, start: int, stop: int) -> RLBatch:
+    """Slice rows ``[start:stop]`` and strip shared trailing all-zero padding."""
+    sub = _slice_batch(batch, start, stop)
+    if sub.size == 0 or sub.max_len <= 1:
+        return sub
+    trim_len = 1
+    if len(sub.cu_seqlens) == sub.size + 1:
+        seq_lens = [
+            sub.cu_seqlens[i + 1] - sub.cu_seqlens[i] for i in range(sub.size)
+        ]
+        trim_len = max(trim_len, max(seq_lens, default=1))
+    # Never trim any position marked active in attention_mask or loss_mask.
+    for row in sub.attention_mask:
+        for pos in range(len(row) - 1, trim_len - 1, -1):
+            if row[pos]:
+                trim_len = pos + 1
+                break
+    for row in sub.loss_mask:
+        for pos in range(len(row) - 1, trim_len - 1, -1):
+            if row[pos]:
+                trim_len = pos + 1
+                break
+    trim_len = min(trim_len, sub.max_len)
+    if trim_len >= sub.max_len:
+        return sub
+    return RLBatch(
+        input_ids=[row[:trim_len] for row in sub.input_ids],
+        attention_mask=[row[:trim_len] for row in sub.attention_mask],
+        loss_mask=[row[:trim_len] for row in sub.loss_mask],
+        position_ids=[row[:trim_len] for row in sub.position_ids],
+        old_logprobs=[row[:trim_len] for row in sub.old_logprobs],
+        versions=[row[:trim_len] for row in sub.versions],
+        rewards=sub.rewards,
+        cu_seqlens=sub.cu_seqlens,
+        max_len=trim_len,
+        sampling_logprobs=[row[:trim_len] for row in sub.sampling_logprobs],
+        routed_experts=[row[:trim_len] for row in sub.routed_experts],
+        modality_mask=[row[:trim_len] for row in sub.modality_mask],
+        media_attachments=sub.media_attachments,
     )
 
 
