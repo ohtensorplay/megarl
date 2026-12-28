@@ -73,14 +73,15 @@ class _LazyPolicyDiagnostics(dict):
     def _get_denom(self) -> Any:
         d = self._denom
         if d is None:
-            # state: (coef_1, is_ratio, mask, row_mask_sum, denom_opt, new_lp, ref, kl_opt,
-            #         kl_type, eps_low, eps_high, off_policy_threshold, adv, behavior)
+            # state: (coef_1_opt, is_ratio, mask, row_mask_sum_opt, denom_opt, new_lp, ref,
+            #         kl_opt, kl_type, eps_low, eps_high, off_policy_threshold, adv, behavior,
+            #         old_lp, importance_sampling_level, delta, supports_delta_clip)
             denom_opt = self._state[4]
-            d = (
-                denom_opt
-                if denom_opt is not None
-                else self._state[3].sum().clamp(min=1.0)
-            )
+            if denom_opt is not None:
+                d = denom_opt
+            else:
+                src = self._state[3] if self._state[3] is not None else self._state[2]
+                d = src.sum().clamp(min=1.0)
             self._denom = d
         return d
 
@@ -88,6 +89,28 @@ class _LazyPolicyDiagnostics(dict):
         dr = self._diag_ratio
         if dr is None:
             coef_1, is_ratio = self._state[0], self._state[1]
+            if coef_1 is None:
+                mask = self._state[2]
+                new_lp = self._state[5]
+                old_lp = self._state[14]
+                is_level = self._state[15]
+                delta = self._state[16]
+                supports_delta = self._state[17]
+                log_ratio = new_lp - old_lp
+                if is_level == "token":
+                    log_iw = log_ratio
+                else:
+                    row_sum = (
+                        self._state[3]
+                        if self._state[3] is not None
+                        else mask.sum(-1)
+                    )
+                    log_iw = (
+                        (log_ratio * mask).sum(-1) / row_sum.clamp(min=1.0)
+                    ).unsqueeze(-1)
+                coef_1 = log_iw.exp()
+                if delta is not None and supports_delta:
+                    coef_1 = coef_1.clamp(max=delta)
             dr = coef_1 * is_ratio if is_ratio is not None else coef_1
             self._diag_ratio = dr
         return dr
@@ -108,6 +131,10 @@ class _LazyPolicyDiagnostics(dict):
             off_policy_threshold,
             adv,
             behavior,
+            _old_lp,
+            _is_level,
+            _delta,
+            _supports_delta,
         ) = self._state
         denom = self._get_denom()
         if key == "mean_ratio":
@@ -270,13 +297,11 @@ def policy_loss(
     if extra_mask is not None:
         em = extra_mask if extra_mask.dtype == mask.dtype else extra_mask.to(mask.dtype)
         mask = mask * em
-    row_mask_sum = mask.sum(-1)
     old = old_logprobs if old_logprobs is not None else tensors.old_logprobs
     if tuple(old.shape) != tuple(new_logprobs.shape):
         raise ValueError(
             f"old_logprobs shape {tuple(old.shape)} != logits token grid {tuple(new_logprobs.shape)}"
         )
-    log_ratio = new_logprobs - old
 
     is_ratio = None
     if is_mode is not None:
@@ -291,16 +316,6 @@ def policy_loss(
             mask=mask,
         )
 
-    if importance_sampling_level == "token":
-        log_iw = log_ratio
-    else:
-        log_iw = ((log_ratio * mask).sum(-1) / row_mask_sum.clamp(min=1.0)).unsqueeze(
-            -1
-        )
-    coef_1 = log_iw.exp()
-    if delta is not None and spec.supports_delta_clip:
-        coef_1 = coef_1.clamp(max=delta)
-
     ref = ref_logprobs if ref_logprobs is not None else old
     per_token_kl = (
         approx_kl(new_logprobs, ref, kl_type=kl_type) if kl_coef != 0.0 else None
@@ -313,8 +328,8 @@ def policy_loss(
         _log_softmax=log_softmax,
         new_logprobs=new_logprobs,
         old_logprobs=old,
-        log_ratio=log_ratio,
-        coef_1=coef_1,
+        _log_ratio=None,
+        _coef_1=None,
         is_ratio=is_ratio,
         _per_token_kl=per_token_kl,
         _kl_mean=None,
@@ -330,9 +345,11 @@ def policy_loss(
         max_completion_length=max_completion_length,
         global_token_count=global_token_count,
         options=dict(loss_options) if loss_options else {},
-        row_mask_sum=row_mask_sum,
+        _row_mask_sum=None,
         _ref_logprobs=ref,
         _kl_type=kl_type,
+        _importance_sampling_level=importance_sampling_level,
+        _supports_delta_clip=spec.supports_delta_clip,
     )
 
     loss, extra_diag = spec.fn(ctx)
@@ -365,10 +382,10 @@ def policy_loss(
         pending_keys.difference_update(extra_diag)
 
     state = (
-        coef_1.detach(),
+        ctx._coef_1.detach() if ctx._coef_1 is not None else None,
         is_ratio.detach() if is_ratio is not None else None,
         mask.detach(),
-        row_mask_sum.detach(),
+        ctx._row_mask_sum.detach() if ctx._row_mask_sum is not None else None,
         ctx._denom.detach() if ctx._denom is not None else None,
         new_logprobs.detach(),
         ref.detach(),
@@ -379,6 +396,10 @@ def policy_loss(
         off_policy_threshold,
         adv_det,
         behavior_det,
+        old.detach(),
+        importance_sampling_level,
+        delta,
+        spec.supports_delta_clip,
     )
     return loss, _LazyPolicyDiagnostics(eager_diag, pending_keys, state)
 

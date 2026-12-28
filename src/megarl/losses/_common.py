@@ -123,8 +123,8 @@ class LossContext:
     _log_softmax: Any
     new_logprobs: Any
     old_logprobs: Any
-    log_ratio: Any
-    coef_1: Any
+    _log_ratio: Any
+    _coef_1: Any
     is_ratio: Any
     _per_token_kl: Any
     _kl_mean: Any
@@ -140,15 +140,50 @@ class LossContext:
     max_completion_length: int | None
     global_token_count: int | None
     options: dict[str, Any]
-    row_mask_sum: Any = None
+    _row_mask_sum: Any = None
     _ref_logprobs: Any = None
     _kl_type: str = "k3"
+    _importance_sampling_level: str = "token"
+    _supports_delta_clip: bool = False
+
+    @property
+    def row_mask_sum(self) -> Any:
+        val = self._row_mask_sum
+        if val is None:
+            val = self.mask.sum(-1)
+            object.__setattr__(self, "_row_mask_sum", val)
+        return val
+
+    @property
+    def log_ratio(self) -> Any:
+        val = self._log_ratio
+        if val is None:
+            val = self.new_logprobs - self.old_logprobs
+            object.__setattr__(self, "_log_ratio", val)
+        return val
+
+    @property
+    def coef_1(self) -> Any:
+        val = self._coef_1
+        if val is None:
+            if self._importance_sampling_level == "token":
+                log_iw = self.log_ratio
+            else:
+                log_iw = (
+                    (self.log_ratio * self.mask).sum(-1)
+                    / self.row_mask_sum.clamp(min=1.0)
+                ).unsqueeze(-1)
+            val = log_iw.exp()
+            if self.delta is not None and self._supports_delta_clip:
+                val = val.clamp(max=self.delta)
+            object.__setattr__(self, "_coef_1", val)
+        return val
 
     @property
     def denom(self) -> Any:
         val = self._denom
         if val is None:
-            src = self.row_mask_sum if self.row_mask_sum is not None else self.mask
+            src = self._row_mask_sum if self._row_mask_sum is not None else self.mask
             val = src.sum().clamp(min=1.0)
             object.__setattr__(self, "_denom", val)
         return val

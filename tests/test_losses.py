@@ -124,3 +124,24 @@ def test_pack_balanced_distributes_sequence_lengths_across_dp_ranks():
     assert max(rank_tokens) - min(rank_tokens) <= 4
     plain = pack_balanced(samples, dp_world_size=4, max_tokens=64)
     assert len(plain) == 4 and all(len(r) >= 1 for r in plain)
+
+
+def test_reverse_kl_lazy_diagnostics_and_backward():
+    tensors = TensorBatch(batch())
+    logits = tp.randn((2, 4, 8), dtype=tp.float32, requires_grad=True)
+    teacher_lp = tp.full((2, 4), -2.0, dtype=tp.float32)
+    advantages = tp.tensor([1.0, -1.0], dtype=tp.float32)
+    loss, diag = policy_loss(
+        logits,
+        tensors,
+        advantages,
+        loss_type="reverse_kl",
+        distill_kl_type="k3",
+        teacher_logprobs=teacher_lp,
+    )
+    assert math.isfinite(float(loss))
+    assert abs(float(diag["reverse_kl"]) - float(loss.detach())) < 1e-6
+    assert float(diag["mean_ratio"]) > 0.0
+    assert 0.0 <= float(diag["clip_fraction"]) <= 1.0
+    loss.backward()
+    assert logits.grad is not None and bool(tp.isfinite(logits.grad).all())

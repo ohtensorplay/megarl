@@ -15,7 +15,16 @@ def _reverse_kl_objective(ctx: LossContext):
     distill_kl_type = str(ctx.options.get("distill_kl_type", "k1"))
     reverse_kl = approx_kl(ctx.new_logprobs, teacher, kl_type=distill_kl_type)
     loss = finalize_per_token_loss(ctx, reverse_kl, reduction="global_token_mean")
-    return loss, {"reverse_kl": masked_mean(reverse_kl.detach(), ctx.mask, ctx.denom)}
+    if (
+        ctx.off_policy_threshold is None
+        and ctx.is_ratio is None
+        and ctx.kl_coef == 0.0
+        and ctx.global_token_count is None
+    ):
+        rk_diag = loss.detach()
+    else:
+        rk_diag = masked_mean(reverse_kl.detach(), ctx.mask, ctx.denom)
+    return loss, {"reverse_kl": rk_diag}
 
 
 register_loss("reverse_kl")(_reverse_kl_objective)
