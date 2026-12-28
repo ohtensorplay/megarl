@@ -82,9 +82,10 @@ class TensorBatch(CoreTensorBatch):
 
 def token_logprobs(logits, input_ids):
     """Log-probability assigned to each target token, shape [B, L]."""
-    return tp.gather(
-        F.log_softmax(logits, dim=-1), -1, input_ids.unsqueeze(-1)
-    ).squeeze(-1)
+    flat_logits = logits.reshape(-1, int(logits.shape[-1]))
+    return -F.cross_entropy(
+        flat_logits, input_ids.reshape(-1), reduction="none", ignore_index=-100
+    ).reshape(logits.shape[:-1])
 
 
 def masked_mean(x, mask, denom) -> Any:
@@ -119,16 +120,16 @@ class LossContext:
 
     loss_type: str
     logits: Any
-    log_softmax: Any
+    _log_softmax: Any
     new_logprobs: Any
     old_logprobs: Any
     log_ratio: Any
     coef_1: Any
     is_ratio: Any
-    per_token_kl: Any
-    kl_mean: Any
+    _per_token_kl: Any
+    _kl_mean: Any
     mask: Any
-    denom: Any
+    _denom: Any
     adv: Any
     tensors: TensorBatch
     epsilon_low: float
@@ -139,6 +140,49 @@ class LossContext:
     max_completion_length: int | None
     global_token_count: int | None
     options: dict[str, Any]
+    row_mask_sum: Any = None
+    _ref_logprobs: Any = None
+    _kl_type: str = "k3"
+
+    @property
+    def denom(self) -> Any:
+        val = self._denom
+        if val is None:
+            src = self.row_mask_sum if self.row_mask_sum is not None else self.mask
+            val = src.sum().clamp(min=1.0)
+            object.__setattr__(self, "_denom", val)
+        return val
+
+    @property
+    def log_softmax(self) -> Any:
+        val = self._log_softmax
+        if val is None:
+            val = F.log_softmax(self.logits, dim=-1)
+            object.__setattr__(self, "_log_softmax", val)
+        return val
+
+    @property
+    def per_token_kl(self) -> Any:
+        val = self._per_token_kl
+        if val is None:
+            from ..kl import approx_kl
+
+            ref = (
+                self._ref_logprobs
+                if self._ref_logprobs is not None
+                else self.old_logprobs
+            )
+            val = approx_kl(self.new_logprobs, ref, kl_type=self._kl_type)
+            object.__setattr__(self, "_per_token_kl", val)
+        return val
+
+    @property
+    def kl_mean(self) -> Any:
+        val = self._kl_mean
+        if val is None:
+            val = (self.per_token_kl * self.mask).sum() / self.denom
+            object.__setattr__(self, "_kl_mean", val)
+        return val
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -161,7 +205,10 @@ def register_loss(
     row_normalized: bool = False,
     default_epsilon_high: float | None = None,
     supports_delta_clip: bool = False,
-) -> Callable[[Callable[[LossContext], tuple[Any, dict[str, Any]]]], Callable[[LossContext], tuple[Any, dict[str, Any]]]]:
+) -> Callable[
+    [Callable[[LossContext], tuple[Any, dict[str, Any]]]],
+    Callable[[LossContext], tuple[Any, dict[str, Any]]],
+]:
     """Register a custom or built-in RL loss plugin under ``name``."""
 
     def decorator(
@@ -209,11 +256,13 @@ def finalize_per_token_loss(
         per_token_loss = per_token_loss * keep
     if apply_is_ratio and ctx.is_ratio is not None:
         per_token_loss = per_token_loss * ctx.is_ratio
-    per_token_loss = per_token_loss + ctx.kl_coef * ctx.per_token_kl
+    if ctx.kl_coef != 0.0:
+        per_token_loss = per_token_loss + ctx.kl_coef * ctx.per_token_kl
     policy_term = per_token_loss * ctx.mask
 
     if reduction == "seq_mean":
-        return (policy_term.sum(-1) / ctx.mask.sum(-1).clamp(min=1.0)).mean()
+        row_sum = ctx.row_mask_sum if ctx.row_mask_sum is not None else ctx.mask.sum(-1)
+        return (policy_term.sum(-1) / row_sum.clamp(min=1.0)).mean()
     if reduction == "token_mean":
         return policy_term.sum() / ctx.denom
     if reduction == "fixed_length":
@@ -226,10 +275,7 @@ def finalize_per_token_loss(
     if reduction == "seq_sum_mean":
         return policy_term.sum(-1).mean()
     if reduction == "global_token_mean":
-        normalizer = (
-            float(ctx.global_token_count)
-            if ctx.global_token_count is not None
-            else float(ctx.denom.detach())
-        )
-        return policy_term.sum() / max(normalizer, 1.0)
+        if ctx.global_token_count is not None:
+            return policy_term.sum() / max(float(ctx.global_token_count), 1.0)
+        return policy_term.sum() / ctx.denom
     raise ValueError(f"unknown internal reduction: {reduction}")

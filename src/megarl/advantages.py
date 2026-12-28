@@ -38,8 +38,10 @@ def group_advantages(
     """
     if scale_rewards not in ("group", "batch", "none"):
         raise ValueError(f"unknown reward scaling: {scale_rewards}")
-    flat = [float(r) for group in groups for r in group]
-    _, batch_std = _stats(flat)
+    batch_std = 0.0
+    if scale_rewards == "batch":
+        flat = [float(r) for group in groups for r in group]
+        _, batch_std = _stats(flat)
     out: list[float] = []
     for rewards in groups:
         if not rewards:
@@ -55,7 +57,9 @@ def group_advantages(
     return out
 
 
-def rloo_advantages(groups: Sequence[Sequence[float]], eps: float = 1e-4) -> list[float]:
+def rloo_advantages(
+    groups: Sequence[Sequence[float]], eps: float = 1e-4
+) -> list[float]:
     """Leave-one-out baseline: ``r_i - mean(r_others)``."""
     out: list[float] = []
     for rewards in groups:
@@ -151,8 +155,6 @@ def gae_advantages(
     advantages = tp.tensor(advantage_rows, dtype=tp.float32)
     returns = tp.tensor(return_rows, dtype=tp.float32)
     if normalize:
-        flat = [v for row in advantage_rows for v, m in zip(row, mask_rows[0]) if float(m) > 0]
-        # Normalize with each row's own mask, not the first row's.
         flat = [
             v
             for row, m_row in zip(advantage_rows, mask_rows)

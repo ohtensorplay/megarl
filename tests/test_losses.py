@@ -4,7 +4,12 @@ import math
 
 import tensorplay as tp
 
-from megarl.batching import collate, from_trajectory, pack_balanced, pack_balanced_with_order
+from megarl.batching import (
+    collate,
+    from_trajectory,
+    pack_balanced,
+    pack_balanced_with_order,
+)
 from megarl.contracts import TrajectoryRecord
 from megarl.losses import (
     LOSS_REGISTRY,
@@ -52,8 +57,14 @@ def test_grpo_loss_backward_and_clipping_diagnostic():
     assert math.isfinite(float(loss))
     loss.backward()
     assert logits.grad is not None
+    assert isinstance(diag, dict)
     assert "clip_fraction" in diag and "kl" in diag
     assert float(diag["mean_ratio"]) > 0
+    assert float(diag.get("kl", -1.0)) >= 0.0
+    items = dict(diag.items())
+    assert "mean_token_logprob" in items and math.isfinite(
+        float(items["mean_token_logprob"])
+    )
 
 
 def test_old_logprob_gap_changes_ratio():
@@ -90,7 +101,9 @@ def test_pack_balanced_distributes_sequence_lengths_across_dp_ranks():
     lengths = [22, 20, 14, 12, 10, 8, 6, 4]
     samples = [
         from_trajectory(
-            TrajectoryRecord(i, 2, [3] * (n - 2), [-0.1] * (n - 2), [], [0] * (n - 2), 1.0, 0, None),
+            TrajectoryRecord(
+                i, 2, [3] * (n - 2), [-0.1] * (n - 2), [], [0] * (n - 2), 1.0, 0, None
+            ),
             [1, 2],
         )
         for i, n in enumerate(lengths)
@@ -98,7 +111,10 @@ def test_pack_balanced_distributes_sequence_lengths_across_dp_ranks():
     per_rank = pack_balanced_with_order(samples, dp_world_size=4, max_tokens=64)
     assert len(per_rank) == 4
     seen_indices = [
-        idx for rank_batches in per_rank for _, indices in rank_batches for idx in indices
+        idx
+        for rank_batches in per_rank
+        for _, indices in rank_batches
+        for idx in indices
     ]
     assert sorted(seen_indices) == list(range(len(samples)))
     rank_tokens = [

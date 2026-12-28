@@ -47,6 +47,171 @@ from .diffusion import diffu_grpo_loss
 LOSS_TYPES: tuple[str, ...] = tuple(LOSS_REGISTRY.keys())
 
 
+class _LazyPolicyDiagnostics(dict):
+    """Dict of policy-loss diagnostics whose detached scalar tensors compute on read.
+
+    Avoids launching ~10–15 diagnostic CUDA kernels (and creating autograd graph
+    nodes) when callers discard ``diagnostics`` or only read a subset of keys.
+    Every deferred state holds only detached tensors, so autograd buffers are
+    never retained past ``backward()``.
+    """
+
+    __slots__ = ("_pending_keys", "_state", "_denom", "_diag_ratio")
+
+    def __init__(
+        self,
+        eager: dict[str, Any],
+        pending_keys: set[str],
+        state: tuple[Any, ...],
+    ) -> None:
+        super().__init__(eager)
+        self._pending_keys = pending_keys
+        self._state = state
+        self._denom: Any = None
+        self._diag_ratio: Any = None
+
+    def _get_denom(self) -> Any:
+        d = self._denom
+        if d is None:
+            # state: (coef_1, is_ratio, mask, row_mask_sum, denom_opt, new_lp, ref, kl_opt,
+            #         kl_type, eps_low, eps_high, off_policy_threshold, adv, behavior)
+            denom_opt = self._state[4]
+            d = (
+                denom_opt
+                if denom_opt is not None
+                else self._state[3].sum().clamp(min=1.0)
+            )
+            self._denom = d
+        return d
+
+    def _get_diag_ratio(self) -> Any:
+        dr = self._diag_ratio
+        if dr is None:
+            coef_1, is_ratio = self._state[0], self._state[1]
+            dr = coef_1 * is_ratio if is_ratio is not None else coef_1
+            self._diag_ratio = dr
+        return dr
+
+    def _compute_key(self, key: str) -> Any:
+        (
+            _coef_1,
+            is_ratio,
+            mask,
+            _row_mask_sum,
+            _denom_opt,
+            new_lp,
+            ref,
+            kl_opt,
+            kl_type,
+            eps_low,
+            eps_high,
+            off_policy_threshold,
+            adv,
+            behavior,
+        ) = self._state
+        denom = self._get_denom()
+        if key == "mean_ratio":
+            return masked_mean(self._get_diag_ratio(), mask, denom)
+        if key == "clip_fraction":
+            dr = self._get_diag_ratio()
+            return (
+                ((dr > 1.0 + eps_high) | (dr < 1.0 - eps_low)).to(tp.float32) * mask
+            ).sum() / denom
+        if key == "kl":
+            pt_kl = (
+                kl_opt
+                if kl_opt is not None
+                else approx_kl(new_lp, ref, kl_type=kl_type)
+            )
+            return masked_mean(pt_kl, mask, denom)
+        if key == "mean_token_logprob":
+            return masked_mean(new_lp, mask, denom)
+        if key == "is_correction_mean":
+            return masked_mean(is_ratio, mask, denom)
+        if key == "is_affected_fraction":
+            return (((is_ratio - 1.0).abs() > 1e-6).to(tp.float32) * mask).sum() / denom
+        if key == "off_policy_keep_fraction":
+            return (
+                off_policy_mask(adv, new_lp, behavior, mask, off_policy_threshold)
+                * mask
+            ).sum() / denom
+        raise KeyError(key)
+
+    def _materialize_key(self, key: str) -> Any:
+        self._pending_keys.remove(key)
+        with tp.no_grad():
+            val = self._compute_key(key)
+        super().__setitem__(key, val)
+        if not self._pending_keys:
+            self._state = ()
+            self._denom = None
+            self._diag_ratio = None
+        return val
+
+    def _materialize_all(self) -> None:
+        if not self._pending_keys:
+            return
+        with tp.no_grad():
+            for key in list(self._pending_keys):
+                super().__setitem__(key, self._compute_key(key))
+            self._pending_keys.clear()
+            self._state = ()
+            self._denom = None
+            self._diag_ratio = None
+
+    def __getitem__(self, key: str) -> Any:
+        if key in self._pending_keys:
+            return self._materialize_key(key)
+        return super().__getitem__(key)
+
+    def get(self, key: str, default: Any = None) -> Any:
+        if key in self._pending_keys:
+            return self._materialize_key(key)
+        return super().get(key, default)
+
+    def __contains__(self, key: object) -> bool:
+        return super().__contains__(key) or key in self._pending_keys
+
+    def __len__(self) -> int:
+        return super().__len__() + len(self._pending_keys)
+
+    def __iter__(self):
+        yield from super().__iter__()
+        yield from self._pending_keys
+
+    def keys(self):
+        if not self._pending_keys:
+            return super().keys()
+        return list(self)
+
+    def items(self):
+        self._materialize_all()
+        return super().items()
+
+    def values(self):
+        self._materialize_all()
+        return super().values()
+
+    def pop(self, key: str, *args: Any) -> Any:
+        if key in self._pending_keys:
+            val = self._materialize_key(key)
+            super().pop(key, None)
+            return val
+        return super().pop(key, *args)
+
+    def copy(self) -> dict[str, Any]:
+        self._materialize_all()
+        return dict(super().items())
+
+    def __repr__(self) -> str:
+        self._materialize_all()
+        return super().__repr__()
+
+    def __eq__(self, other: object) -> bool:
+        self._materialize_all()
+        return super().__eq__(other)
+
+
 def policy_loss(
     logits,
     tensors: TensorBatch,
@@ -92,14 +257,20 @@ def policy_loss(
         )
     )
 
-    log_softmax = F.log_softmax(logits, dim=-1)
-    new_logprobs = tp.gather(
-        log_softmax, -1, tensors.input_ids.unsqueeze(-1)
-    ).squeeze(-1)
+    if entropy_coef:
+        log_softmax = F.log_softmax(logits, dim=-1)
+        new_logprobs = tp.gather(
+            log_softmax, -1, tensors.input_ids.unsqueeze(-1)
+        ).squeeze(-1)
+    else:
+        log_softmax = None
+        new_logprobs = token_logprobs(logits, tensors.input_ids)
+
     mask = tensors.loss_mask
     if extra_mask is not None:
-        mask = mask * extra_mask.to(mask.dtype)
-    denom = mask.sum().clamp(min=1.0)
+        em = extra_mask if extra_mask.dtype == mask.dtype else extra_mask.to(mask.dtype)
+        mask = mask * em
+    row_mask_sum = mask.sum(-1)
     old = old_logprobs if old_logprobs is not None else tensors.old_logprobs
     if tuple(old.shape) != tuple(new_logprobs.shape):
         raise ValueError(
@@ -123,31 +294,32 @@ def policy_loss(
     if importance_sampling_level == "token":
         log_iw = log_ratio
     else:
-        log_iw = (
-            (log_ratio * mask).sum(-1) / mask.sum(-1).clamp(min=1.0)
-        ).unsqueeze(-1)
+        log_iw = ((log_ratio * mask).sum(-1) / row_mask_sum.clamp(min=1.0)).unsqueeze(
+            -1
+        )
     coef_1 = log_iw.exp()
     if delta is not None and spec.supports_delta_clip:
         coef_1 = coef_1.clamp(max=delta)
 
     ref = ref_logprobs if ref_logprobs is not None else old
-    per_token_kl = approx_kl(new_logprobs, ref, kl_type=kl_type)
-    kl_mean = (per_token_kl * mask).sum() / denom
+    per_token_kl = (
+        approx_kl(new_logprobs, ref, kl_type=kl_type) if kl_coef != 0.0 else None
+    )
     adv = as_token_advantages(advantages, new_logprobs)
 
     ctx = LossContext(
         loss_type=loss_type,
         logits=logits,
-        log_softmax=log_softmax,
+        _log_softmax=log_softmax,
         new_logprobs=new_logprobs,
         old_logprobs=old,
         log_ratio=log_ratio,
         coef_1=coef_1,
         is_ratio=is_ratio,
-        per_token_kl=per_token_kl,
-        kl_mean=kl_mean,
+        _per_token_kl=per_token_kl,
+        _kl_mean=None,
         mask=mask,
-        denom=denom,
+        _denom=None,
         adv=adv,
         tensors=tensors,
         epsilon_low=epsilon_low,
@@ -157,46 +329,58 @@ def policy_loss(
         off_policy_threshold=off_policy_threshold,
         max_completion_length=max_completion_length,
         global_token_count=global_token_count,
-        options=dict(loss_options),
+        options=dict(loss_options) if loss_options else {},
+        row_mask_sum=row_mask_sum,
+        _ref_logprobs=ref,
+        _kl_type=kl_type,
     )
 
     loss, extra_diag = spec.fn(ctx)
 
-    diag_ratio = coef_1 * is_ratio if is_ratio is not None else coef_1
-    diagnostics: dict[str, Any] = {
-        "loss": loss,
-        "mean_ratio": masked_mean(diag_ratio, mask, denom),
-        "clip_fraction": (
-            ((diag_ratio > 1.0 + high) | (diag_ratio < 1.0 - epsilon_low)).to(
-                tp.float32
-            )
-            * mask
-        ).sum()
-        / denom,
-        "kl": kl_mean,
-        "mean_token_logprob": masked_mean(new_logprobs, mask, denom),
-    }
-    diagnostics.update(extra_diag)
-    if is_ratio is not None:
-        diagnostics["is_correction_mean"] = masked_mean(is_ratio, mask, denom)
-        diagnostics["is_affected_fraction"] = (
-            ((is_ratio - 1.0).abs() > 1e-6).to(tp.float32) * mask
-        ).sum() / denom
-    if off_policy_threshold is not None:
-        behavior = tensors.sampling_logprobs if is_ratio is not None else old
-        diagnostics["off_policy_keep_fraction"] = (
-            off_policy_mask(adv, new_logprobs, behavior, mask, off_policy_threshold)
-            * mask
-        ).sum() / denom
+    eager_diag: dict[str, Any] = {"loss": loss}
+    if extra_diag:
+        eager_diag.update(extra_diag)
 
     if entropy_coef:
+        assert log_softmax is not None
         entropy = -(log_softmax.exp() * log_softmax).sum(-1)
-        entropy_mean = masked_mean(entropy, mask, denom)
+        entropy_mean = masked_mean(entropy, mask, ctx.denom)
         loss = loss - entropy_coef * entropy_mean
-        diagnostics["entropy"] = entropy_mean
-        diagnostics["loss"] = loss
+        eager_diag["entropy"] = entropy_mean
+        eager_diag["loss"] = loss
 
-    return loss, diagnostics
+    pending_keys = {"mean_ratio", "clip_fraction", "kl", "mean_token_logprob"}
+    if is_ratio is not None:
+        pending_keys.add("is_correction_mean")
+        pending_keys.add("is_affected_fraction")
+    behavior_det = None
+    adv_det = None
+    if off_policy_threshold is not None:
+        pending_keys.add("off_policy_keep_fraction")
+        behavior_det = (
+            tensors.sampling_logprobs.detach() if is_ratio is not None else old.detach()
+        )
+        adv_det = adv.detach()
+    if extra_diag:
+        pending_keys.difference_update(extra_diag)
+
+    state = (
+        coef_1.detach(),
+        is_ratio.detach() if is_ratio is not None else None,
+        mask.detach(),
+        row_mask_sum.detach(),
+        ctx._denom.detach() if ctx._denom is not None else None,
+        new_logprobs.detach(),
+        ref.detach(),
+        ctx._per_token_kl.detach() if ctx._per_token_kl is not None else None,
+        kl_type,
+        epsilon_low,
+        high,
+        off_policy_threshold,
+        adv_det,
+        behavior_det,
+    )
+    return loss, _LazyPolicyDiagnostics(eager_diag, pending_keys, state)
 
 
 __all__ = [
