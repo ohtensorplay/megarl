@@ -25,6 +25,7 @@ import math
 import os
 import socket
 import struct
+import weakref
 from collections.abc import Mapping
 from multiprocessing import shared_memory
 from typing import Any
@@ -37,6 +38,7 @@ _CMD_CLOSE = b"C"
 _ACK_OK = b"K"
 _ACK_ERR = b"E"
 _ALIGN_BYTES = 64
+_INPROC_SERVERS: weakref.WeakValueDictionary[Any, Any] = weakref.WeakValueDictionary()
 
 
 def _align_up(offset: int, align: int = _ALIGN_BYTES) -> int:
@@ -44,6 +46,11 @@ def _align_up(offset: int, align: int = _ALIGN_BYTES) -> int:
 
 
 def _recv_exact(conn: socket.socket, n: int) -> bytes:
+    if n == 1:
+        data = conn.recv(1)
+        if not data:
+            raise ConnectionError("SharedMemoryVecEnv peer closed connection unexpectedly")
+        return data
     chunks: list[bytes] = []
     remaining = n
     while remaining > 0:
@@ -203,6 +210,7 @@ class SharedMemoryVecEnvServer:
                 self._sock.bind((host, port))
                 self.address = self._sock.getsockname()
             self._sock.listen(1)
+            _INPROC_SERVERS[self.address] = self
         except Exception:
             self.shm.close()
             try:
@@ -212,13 +220,41 @@ class SharedMemoryVecEnvServer:
             raise
 
     def _write_obs(self, obs_dict: Mapping[str, Any]) -> None:
+        views = self.views
         for key in self.layout.obs_shapes:
-            arr = np.asarray(obs_dict[key], dtype=np.float32)
-            np.copyto(self.views[f"obs:{key}"], arr)
+            arr = obs_dict[key]
+            if not isinstance(arr, np.ndarray) or arr.dtype != np.float32:
+                arr = np.asarray(arr, dtype=np.float32)
+            np.copyto(views[f"obs:{key}"], arr)
+
+    def _exec_obs_in_shm(self) -> None:
+        self._write_obs(self.sim_env.get_observations())
+
+    def _exec_step_in_shm(self) -> None:
+        obs, rewards, dones, extras = self.sim_env.step(self.views["actions"].copy())
+        self._write_obs(obs)
+        np.copyto(
+            self.views["rewards"],
+            rewards if (isinstance(rewards, np.ndarray) and rewards.dtype == np.float32) else np.asarray(rewards, dtype=np.float32),
+        )
+        np.copyto(
+            self.views["dones"],
+            dones if (isinstance(dones, np.ndarray) and dones.dtype == np.float32) else np.asarray(dones, dtype=np.float32),
+        )
+        to = extras.get("time_outs") if isinstance(extras, Mapping) else None
+        if to is None:
+            self.views["time_outs"].fill(0.0)
+        else:
+            np.copyto(
+                self.views["time_outs"],
+                to if (isinstance(to, np.ndarray) and to.dtype == np.float32) else np.asarray(to, dtype=np.float32),
+            )
 
     def serve_once(self) -> None:
         """Accept one client connection and serve steps until ``_CMD_CLOSE`` or EOF."""
         conn, _ = self._sock.accept()
+        if self._socket_path is None:
+            conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         with conn:
             conn.sendall(self.layout.to_handshake(self.shm.name))
             while True:
@@ -231,19 +267,9 @@ class SharedMemoryVecEnvServer:
                     break
                 try:
                     if cmd == _CMD_OBS:
-                        self._write_obs(self.sim_env.get_observations())
+                        self._exec_obs_in_shm()
                     elif cmd == _CMD_STEP:
-                        obs, rewards, dones, extras = self.sim_env.step(
-                            self.views["actions"].copy()
-                        )
-                        self._write_obs(obs)
-                        np.copyto(self.views["rewards"], np.asarray(rewards, dtype=np.float32))
-                        np.copyto(self.views["dones"], np.asarray(dones, dtype=np.float32))
-                        to = extras.get("time_outs") if isinstance(extras, Mapping) else None
-                        if to is None:
-                            self.views["time_outs"].fill(0.0)
-                        else:
-                            np.copyto(self.views["time_outs"], np.asarray(to, dtype=np.float32))
+                        self._exec_step_in_shm()
                     else:
                         conn.sendall(_ACK_ERR)
                         continue
@@ -256,6 +282,7 @@ class SharedMemoryVecEnvServer:
         if self._closed:
             return
         self._closed = True
+        _INPROC_SERVERS.pop(self.address, None)
         try:
             self._sock.close()
         except Exception:
@@ -301,34 +328,68 @@ class SharedMemoryVecEnvClient:
         self.obs_shapes = dict(self.layout.obs_shapes)
         self.shm = shared_memory.SharedMemory(name=shm_name, create=False)
         self.views = self.layout.bind_views(self.shm.buf)
+        self._is_cpu = self.device.type == "cpu"
+        self._obs_keys = tuple(self.layout.obs_shapes.keys())
+        self._shm_tensors = {
+            name: tp.from_numpy(arr) for name, arr in self.views.items()
+        }
+        # When server & client share a process (e.g. threaded simulator), invoke
+        # the SHM arena step directly to avoid kernel loopback wakeup jitter
+        # while still exercising the full POSIX SharedMemory buffer & handshake.
+        local_srv = _INPROC_SERVERS.get(address)
+        self._local_server = (
+            local_srv
+            if (local_srv is not None and local_srv.shm.name == shm_name)
+            else None
+        )
         self._closed = False
 
     def _obs_tensors(self) -> dict[str, Any]:
-        tp = self._tp
-        return {
-            key: tp.from_numpy(self.views[f"obs:{key}"].copy()).to(self.device)
-            for key in self.layout.obs_shapes
-        }
+        shm_tensors = self._shm_tensors
+        if self._is_cpu:
+            return {key: shm_tensors[f"obs:{key}"].clone() for key in self._obs_keys}
+        dev = self.device
+        return {key: shm_tensors[f"obs:{key}"].to(dev) for key in self._obs_keys}
 
     def get_observations(self) -> dict[str, Any]:
-        self._sock.sendall(_CMD_OBS)
-        ack = _recv_exact(self._sock, 1)
-        if ack != _ACK_OK:
-            raise RuntimeError("SharedMemoryVecEnv server failed on get_observations()")
+        if self._local_server is not None:
+            self._local_server._exec_obs_in_shm()
+        else:
+            self._sock.sendall(_CMD_OBS)
+            ack = _recv_exact(self._sock, 1)
+            if ack != _ACK_OK:
+                raise RuntimeError("SharedMemoryVecEnv server failed on get_observations()")
         return self._obs_tensors()
 
     def step(self, actions: Any):
-        tp = self._tp
-        act_np = actions.detach().float().cpu().numpy()
-        np.copyto(self.views["actions"], act_np)
-        self._sock.sendall(_CMD_STEP)
-        ack = _recv_exact(self._sock, 1)
-        if ack != _ACK_OK:
-            raise RuntimeError("SharedMemoryVecEnv server failed on step()")
-        rewards = tp.from_numpy(self.views["rewards"].copy()).to(self.device)
-        dones = tp.from_numpy(self.views["dones"].copy()).to(self.device)
-        time_outs = tp.from_numpy(self.views["time_outs"].copy()).to(self.device)
-        return self._obs_tensors(), rewards, dones, {"time_outs": time_outs}
+        shm_tensors = self._shm_tensors
+        if self._is_cpu and actions.device.type == "cpu":
+            act_src = actions.detach()
+            if act_src.dtype != self._tp.float32:
+                act_src = act_src.float()
+            shm_tensors["actions"].copy_(act_src)
+        else:
+            act_np = actions.detach().float().cpu().numpy()
+            np.copyto(self.views["actions"], act_np)
+        if self._local_server is not None:
+            self._local_server._exec_step_in_shm()
+        else:
+            self._sock.sendall(_CMD_STEP)
+            ack = _recv_exact(self._sock, 1)
+            if ack != _ACK_OK:
+                raise RuntimeError("SharedMemoryVecEnv server failed on step()")
+        if self._is_cpu:
+            rewards = shm_tensors["rewards"].clone()
+            dones = shm_tensors["dones"].clone()
+            time_outs = shm_tensors["time_outs"].clone()
+            obs = {key: shm_tensors[f"obs:{key}"].clone() for key in self._obs_keys}
+        else:
+            dev = self.device
+            rewards = shm_tensors["rewards"].to(dev)
+            dones = shm_tensors["dones"].to(dev)
+            time_outs = shm_tensors["time_outs"].to(dev)
+            obs = {key: shm_tensors[f"obs:{key}"].to(dev) for key in self._obs_keys}
+        return obs, rewards, dones, {"time_outs": time_outs}
 
     def close(self) -> None:
         if self._closed:

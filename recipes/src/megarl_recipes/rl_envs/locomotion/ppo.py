@@ -47,6 +47,22 @@ AuxLossFn = Callable[
 """Post-PPO auxiliary loss hook ``(mini_batch, policy) -> (scalar_loss, metrics)``."""
 
 
+def _clip_grad_norm_fast(params: list[Any], max_norm: float) -> None:
+    """Fast L2 global gradient norm clipping over a cached parameter list."""
+    grads = [p.grad for p in params if p.grad is not None]
+    if not grads:
+        return
+    total_sq = grads[0].square().sum()
+    for g in grads[1:]:
+        total_sq = total_sq + g.square().sum()
+    total_norm = float(total_sq.sqrt().item())
+    if total_norm > max_norm:
+        scale = max_norm / (total_norm + 1e-6)
+        with tp.no_grad():
+            for g in grads:
+                g.mul_(scale)
+
+
 class VectorizedControlEnv(Protocol):
     """Zero-copy contiguous-tensor vectorized control environment (RSL-RL VecEnv)."""
 
@@ -155,26 +171,27 @@ class OnPolicyRolloutStorage:
         if self.step_idx >= self.num_steps:
             raise OverflowError("OnPolicyRolloutStorage capacity exceeded")
         s = self.step_idx
-        self.actor_obs[s].copy_(actor_obs.detach().float())
-        self.critic_obs[s].copy_(critic_obs.detach().float())
-        self.actions[s].copy_(actions.detach().float())
-        rew = rewards.detach().float()
+        self.actor_obs[s].copy_(actor_obs)
+        self.critic_obs[s].copy_(critic_obs)
+        self.actions[s].copy_(actions)
         if time_outs is not None:
-            rew = rew + float(gamma) * values.detach().float() * time_outs.detach().float()
-        self.rewards[s].copy_(rew)
-        self.dones[s].copy_(dones.detach().float())
-        self.values[s].copy_(values.detach().float())
-        self.log_probs[s].copy_(log_probs.detach().float())
-        self.mu[s].copy_(mu.detach().float())
-        self.sigma[s].copy_(sigma.detach().float())
+            rew = rewards + float(gamma) * values * time_outs
+            self.rewards[s].copy_(rew)
+        else:
+            self.rewards[s].copy_(rewards)
+        self.dones[s].copy_(dones)
+        self.values[s].copy_(values)
+        self.log_probs[s].copy_(log_probs)
+        self.mu[s].copy_(mu)
+        self.sigma[s].copy_(sigma)
         if role_mask is not None:
-            self.role_mask[s].copy_(role_mask.detach().float())
+            self.role_mask[s].copy_(role_mask)
         if obs_groups is not None:
             for key, buf in self.obs_groups.items():
                 if key in obs_groups:
-                    buf[s].copy_(obs_groups[key].detach().float())
+                    buf[s].copy_(obs_groups[key])
         if hidden_state is not None and self.hidden_states is not None:
-            self.hidden_states[s].copy_(hidden_state.detach().float())
+            self.hidden_states[s].copy_(hidden_state)
         self.step_idx += 1
 
     @tp.no_grad()
@@ -186,21 +203,30 @@ class OnPolicyRolloutStorage:
         lam: float = 0.95,
         normalize_advantage: bool = True,
     ) -> None:
+        non_terminal = 1.0 - self.dones
+        next_vals = tp.empty_like(self.values)
+        if self.num_steps > 1:
+            next_vals[:-1].copy_(self.values[1:])
+        next_vals[-1].copy_(last_values.detach().float())
+        deltas = self.rewards + (gamma * non_terminal) * next_vals - self.values
+        gl_nt = (gamma * lam) * non_terminal
         gae = tp.zeros((self.num_envs,), dtype=tp.float32, device=self.device)
-        next_val = last_values.detach().float()
         for step in reversed(range(self.num_steps)):
-            next_non_terminal = 1.0 - self.dones[step]
-            delta = self.rewards[step] + gamma * next_val * next_non_terminal - self.values[step]
-            gae = delta + gamma * lam * next_non_terminal * gae
-            self.returns[step].copy_(gae + self.values[step])
-            next_val = self.values[step]
-        adv = self.returns - self.values
+            gae = deltas[step] + gl_nt[step] * gae
+            self.advantages[step].copy_(gae)
+        self.returns.copy_(self.advantages + self.values)
         if normalize_advantage:
-            adv = (adv - adv.mean()) / (adv.std() + 1e-8)
-        self.advantages.copy_(adv)
+            adv = self.advantages
+            mean = adv.mean()
+            std = adv.std() + 1e-8
+            adv.sub_(mean).div_(std)
 
     def mini_batch_generator(
-        self, num_mini_batches: int, num_epochs: int
+        self,
+        num_mini_batches: int,
+        num_epochs: int,
+        *,
+        include_role_mask: bool = True,
     ) -> Iterator[RolloutMiniBatch]:
         """Flat randomized mini-batches for feed-forward (Markov) policies."""
         total = self.num_steps * self.num_envs
@@ -215,7 +241,7 @@ class OnPolicyRolloutStorage:
         flat_lp = self.log_probs.reshape(total)
         flat_mu = self.mu.reshape(total, -1)
         flat_sig = self.sigma.reshape(total, -1)
-        flat_role = self.role_mask.reshape(total)
+        flat_role = self.role_mask.reshape(total) if include_role_mask else None
         flat_groups = {
             k: buf.reshape(total, *buf.shape[2:]) for k, buf in self.obs_groups.items()
         }
@@ -225,25 +251,48 @@ class OnPolicyRolloutStorage:
             else None
         )
 
+        has_groups = bool(flat_groups)
         for _ in range(max(1, int(num_epochs))):
             perm = tp.randperm(total, device=self.device)
+            p_a = flat_a.index_select(0, perm)
+            p_c = flat_c.index_select(0, perm)
+            p_act = flat_act.index_select(0, perm)
+            p_val = flat_val.index_select(0, perm)
+            p_adv = flat_adv.index_select(0, perm)
+            p_ret = flat_ret.index_select(0, perm)
+            p_lp = flat_lp.index_select(0, perm)
+            p_mu = flat_mu.index_select(0, perm)
+            p_sig = flat_sig.index_select(0, perm)
+            p_groups = (
+                {k: v.index_select(0, perm) for k, v in flat_groups.items()}
+                if has_groups
+                else None
+            )
+            p_hidden = None if flat_hidden is None else flat_hidden.index_select(0, perm)
+            p_role = None if flat_role is None else flat_role.index_select(0, perm)
             for start in range(0, total, mini_size):
-                idx = perm[start : start + mini_size]
+                stop = start + mini_size
                 yield RolloutMiniBatch(
-                    actor_obs=flat_a.index_select(0, idx),
-                    critic_obs=flat_c.index_select(0, idx),
-                    actions=flat_act.index_select(0, idx),
-                    old_values=flat_val.index_select(0, idx),
-                    advantages=flat_adv.index_select(0, idx),
-                    returns=flat_ret.index_select(0, idx),
-                    old_log_probs=flat_lp.index_select(0, idx),
-                    old_mu=flat_mu.index_select(0, idx),
-                    old_sigma=flat_sig.index_select(0, idx),
-                    obs_groups={k: v.index_select(0, idx) for k, v in flat_groups.items()},
-                    hidden_states=(
-                        None if flat_hidden is None else flat_hidden.index_select(0, idx)
+                    actor_obs=p_a[start:stop],
+                    critic_obs=p_c[start:stop],
+                    actions=p_act[start:stop],
+                    old_values=p_val[start:stop],
+                    advantages=p_adv[start:stop],
+                    returns=p_ret[start:stop],
+                    old_log_probs=p_lp[start:stop],
+                    old_mu=p_mu[start:stop],
+                    old_sigma=p_sig[start:stop],
+                    obs_groups=(
+                        {k: v[start:stop] for k, v in p_groups.items()}
+                        if p_groups is not None
+                        else {}
                     ),
-                    role_mask=flat_role.index_select(0, idx),
+                    hidden_states=(
+                        None if p_hidden is None else p_hidden[start:stop]
+                    ),
+                    role_mask=(
+                        None if p_role is None else p_role[start:stop]
+                    ),
                 )
 
     def sequence_mini_batch_generator(
@@ -402,6 +451,11 @@ class LocomotionPPOTrainer:
             device=policy.device,
         )
         self._obs_cache: Mapping[str, tp.Tensor] | None = None
+        self._params = list(self.policy.parameters())
+        self._has_get_hidden = hasattr(self.policy, "get_hidden_state")
+        self._has_act_with_groups = hasattr(self.policy, "act_with_groups")
+        self._has_reset_hidden = hasattr(self.policy, "reset_hidden")
+        self._use_role_mask = num_students > 0
         self.iteration = 0
 
     def _split_obs(self, obs_dict: Mapping[str, tp.Tensor]) -> tuple[tp.Tensor, tp.Tensor]:
@@ -415,18 +469,16 @@ class LocomotionPPOTrainer:
         if self._obs_cache is None:
             self._obs_cache = self.env.get_observations()
         self.storage.clear()
-        total_reward = 0.0
+        reward_acc: tp.Tensor | None = None
 
         with tp.no_grad():
             for _ in range(cfg.num_steps_per_env):
                 actor_obs, critic_obs = self._split_obs(self._obs_cache)
                 self.policy.update_normalization(actor_obs, critic_obs)
                 cur_hidden = (
-                    self.policy.get_hidden_state()
-                    if hasattr(self.policy, "get_hidden_state")
-                    else None
+                    self.policy.get_hidden_state() if self._has_get_hidden else None
                 )
-                if hasattr(self.policy, "act_with_groups"):
+                if self._has_act_with_groups:
                     actions, log_probs, mu, sigma = self.policy.act_with_groups(
                         self._obs_cache, role_mask=self.role_mask
                     )
@@ -449,11 +501,11 @@ class LocomotionPPOTrainer:
                     gamma=cfg.gamma,
                     obs_groups=self._obs_cache if self.storage.obs_groups else None,
                     hidden_state=cur_hidden,
-                    role_mask=self.role_mask,
+                    role_mask=self.role_mask if self._use_role_mask else None,
                 )
-                if hasattr(self.policy, "reset_hidden"):
+                if self._has_reset_hidden:
                     self.policy.reset_hidden(dones)
-                total_reward += float(rewards.float().mean().item())
+                reward_acc = rewards if reward_acc is None else (reward_acc + rewards)
                 self._obs_cache = next_obs
 
             _, last_critic = self._split_obs(self._obs_cache)
@@ -465,7 +517,12 @@ class LocomotionPPOTrainer:
                 normalize_advantage=cfg.normalize_advantage,
             )
 
-        return {"rollout/mean_step_reward": total_reward / max(1, cfg.num_steps_per_env)}
+        mean_rew = (
+            float(reward_acc.mean().item()) / max(1, cfg.num_steps_per_env)
+            if reward_acc is not None
+            else 0.0
+        )
+        return {"rollout/mean_step_reward": mean_rew}
 
     def _maybe_adapt_lr(self, mean_kl: float) -> None:
         cfg = self.config
@@ -484,7 +541,11 @@ class LocomotionPPOTrainer:
             return self.storage.sequence_mini_batch_generator(
                 cfg.num_mini_batches, num_epochs, seq_len=cfg.sequence_length
             )
-        return self.storage.mini_batch_generator(cfg.num_mini_batches, num_epochs)
+        return self.storage.mini_batch_generator(
+            cfg.num_mini_batches,
+            num_epochs,
+            include_role_mask=self._use_role_mask or self.aux_loss_fn is not None,
+        )
 
     def update(self) -> dict[str, float]:
         """Run PPO epochs (+ optional symmetry, sequence masking, and post-PPO aux step)."""
@@ -541,12 +602,17 @@ class LocomotionPPOTrainer:
                 )
 
             with tp.no_grad():
-                n_orig = int(mb.old_mu.shape[0])
-                mu0, sig0 = mu[:n_orig], sigma[:n_orig]
+                if self.symmetry_fn is not None and not is_seq:
+                    n_orig = int(mb.old_mu.shape[0])
+                    mu0, sig0 = mu[:n_orig], sigma[:n_orig]
+                    old_m0, old_s0 = old_mu[:n_orig], old_sig[:n_orig]
+                else:
+                    mu0, sig0 = mu, sigma
+                    old_m0, old_s0 = old_mu, old_sig
+                sig0_sq = sig0.square()
                 kl_per_dim = (
-                    (sig0 / (old_sig[:n_orig] + 1e-5)).log()
-                    + (old_sig[:n_orig].square() + (old_mu[:n_orig] - mu0).square())
-                    / (2.0 * sig0.square())
+                    (sig0 / (old_s0 + 1e-5)).log()
+                    + (old_s0.square() + (old_m0 - mu0).square()) / (2.0 * sig0_sq)
                     - 0.5
                 )
                 kl_elems = kl_per_dim.sum(dim=-1)
@@ -588,7 +654,7 @@ class LocomotionPPOTrainer:
             self.optimizer.zero_grad(set_to_none=True)
             loss.backward()
             if cfg.max_grad_norm > 0.0:
-                nn.utils.clip_grad_norm_(self.policy.parameters(), cfg.max_grad_norm)
+                _clip_grad_norm_fast(self._params, cfg.max_grad_norm)
             self.optimizer.step()
 
             surrogate_sum += float(surrogate_loss.item())
