@@ -73,7 +73,7 @@ def test_step_updates_weights_and_bumps_version():
 def test_rate_limiter_caps_admission_independently_of_concurrency():
     telemetry = Telemetry()
     config = ControllerConfig(
-        max_staleness=0,
+        max_offpolicy_tokens=0,
         consumer_batch_size=1,
         concurrency=64,
         trajectories_per_sec=0.1,  # one token every 10s: no refill mid-test
@@ -103,7 +103,7 @@ def test_restore_checkpoint_rebases_admission_window():
     trainer.set_version = versions.append  # type: ignore[attr-defined]
     controller = Controller(
         ControllerConfig(
-            max_staleness=0,
+            max_offpolicy_tokens=0,
             consumer_batch_size=32,
             concurrency=256,
             group_size=2,

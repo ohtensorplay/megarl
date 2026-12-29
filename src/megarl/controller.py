@@ -14,13 +14,13 @@ from typing import Protocol, Sequence
 from .batching import (
     RLBatch,
     RLSample,
+    build_preference_pairs,
     collate_preference_pairs,
     from_trajectory,
     pack_with_order,
 )
 from .control import LeaseTable, RateLimiter, StalenessBudget, VersionLedger, rate_limit
 from .contracts import RolloutRequest, SamplingParams, TrajectoryRecord
-from .dpo import build_preference_pairs
 from . import advantages as _advantages
 
 
@@ -74,9 +74,7 @@ class Trainer(Protocol):
 
 @dataclasses.dataclass(frozen=True, slots=True)
 class ControllerConfig:
-    max_staleness: int = 4
-    """Deprecated alias; kept for compatibility. Prefer max_offpolicy_tokens."""
-    max_offpolicy_tokens: int | None = None
+    max_offpolicy_tokens: int = 4
     """Single typed staleness budget (policy versions), enforced in the loss."""
     consumer_batch_size: int = 32
     concurrency: int = 64
@@ -138,11 +136,7 @@ class Controller:
         self.telemetry = telemetry or Telemetry()
         self.weight_path = weight_path
         self.weight_sync = weight_sync
-        self.offpolicy_budget = (
-            config.max_offpolicy_tokens
-            if config.max_offpolicy_tokens is not None
-            else config.max_staleness
-        )
+        self.offpolicy_budget = int(config.max_offpolicy_tokens)
         self.budget = StalenessBudget(
             self.offpolicy_budget, config.consumer_batch_size, config.concurrency
         )
@@ -276,7 +270,10 @@ class Controller:
 
         stale = self.ledger.stale_tokens(self.budget, self.version)
         self.telemetry.emit(
-            "staleness", version=self.version, stale_tokens=stale, budget=self.config.max_staleness
+            "staleness",
+            version=self.version,
+            stale_tokens=stale,
+            budget=self.offpolicy_budget,
         )
 
         samples: list[RLSample] = []

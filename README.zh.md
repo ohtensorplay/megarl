@@ -104,7 +104,7 @@ cargo test --manifest-path rust/Cargo.toml --workspace --exclude megarl-rs -j 4
 | --- | --- |
 | `src/megarl/contracts.py`、`control.py` | MGRL v1 控制帧与 Rust 陈旧度/版本/租约句柄 |
 | `src/megarl/controller.py`、`async_controller.py` | 同步与异步 RL 编排循环 |
-| `src/megarl/trainer.py`、`dpo.py`、`losses/` | `TensorPlayTrainer`（复用 `megaTrain.StepExecutor`）、策略损失族与 DPO 委托 |
+| `src/megarl/trainer.py`、`losses/` | `TensorPlayTrainer`（复用 `megaTrain.StepExecutor` 与 `megatrain.alignment`）、策略损失族 |
 | `src/megarl/weight_stream.py`、`weights.py`、`quant.py`、`gpu_sync.py`、`rdma.py`、`moe.py` | 统一 `WeightDeltaStream`（`MGWS` v1）、稀疏/量化增量与 CUDA-IPC/NCCL/RDMA 同步 |
 | `src/megarl/lifecycle.py`、`hostmem.py`、`dataplane.py` | `UnifiedRuntimeLifecycle`（`TokenRuntime` + `GraphRuntime`）、Layer 0 `pinned_host_alloc` 内存池与 SHM 数据面 |
 | `src/megarl/rollout.py`、`trt_rollout.py`、`gateway.py`、`worker.py` | MegaInfer / TensorRT Rollout 适配器与共享 Rust 控制面网关客户端 |

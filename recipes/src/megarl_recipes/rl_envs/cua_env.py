@@ -814,7 +814,7 @@ class BehaviorBestOfNSelector:
     verifiable reward) so either:
     * A VLM/LLM comparative judge picks the winning trajectory at test time, OR
     * Deterministic verifiable-score + efficiency ranking selects the winner
-      and mines ``(chosen, rejected)`` preference pairs for ``megarl.dpo``.
+      and mines ``(chosen, rejected)`` preference pairs for ``megatrain.alignment.dpo_loss``.
     """
 
     @staticmethod

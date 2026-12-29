@@ -2,9 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Canonical ``WeightDeltaStream`` wire protocol unifying RL weight transfers.
 
-Replaces separate bespoke framing formats (``MGDP`` / ``MGTS`` / ``MGDQ`` /
-transport-specific JSON wrappers) with ONE versioned, checksummed binary stream
-format (``MGWS`` v1) supporting:
+Provides ONE versioned, checksummed binary stream format (``MGWS`` v1)
+supporting:
 
 * ``tensor``      — full or partial named tensor snapshots;
 * ``delta``       — sparse byte-range parameter deltas;

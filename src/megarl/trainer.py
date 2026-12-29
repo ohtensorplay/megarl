@@ -34,7 +34,9 @@ from megatrain.trainer import MANIFEST
 
 from .advantages import gae_advantages, token_rewards
 from .batching import RLBatch
-from .dpo import DPO_LOSS_TYPES, dpo_loss, sequence_logps
+from megatrain.alignment import dpo_loss, sequence_logprobs
+
+DPO_LOSS_TYPES = ("sigmoid", "ipo")
 from .kl import KL_ESTIMATORS, approx_kl
 from .losses import (
     LOSS_REGISTRY,
@@ -799,31 +801,29 @@ class TensorPlayTrainer(BaseTrainer):
         ) -> tuple[Any, dict[str, Any]]:
             policy_chosen_logits, policy_rejected_logits = outputs
             chosen_t, rejected_t = pair
-            pc = sequence_logps(
+            pc_sum, _, pc_mean = sequence_logprobs(
                 policy_chosen_logits, chosen_t.input_ids, chosen_t.loss_mask
             )
-            pr = sequence_logps(
+            pr_sum, _, pr_mean = sequence_logprobs(
                 policy_rejected_logits, rejected_t.input_ids, rejected_t.loss_mask
             )
+            pc = pc_mean if cfg.dpo_length_normalize else pc_sum
+            pr = pr_mean if cfg.dpo_length_normalize else pr_sum
             ref_chosen = ref_rejected = None
             if self.ref_model is not None:
                 with tp.no_grad():
-                    ref_chosen = sequence_logps(
+                    rc_sum, _, rc_mean = sequence_logprobs(
                         self.ref_fn(self.ref_model, chosen_t),
                         chosen_t.input_ids,
                         chosen_t.loss_mask,
                     )
-                    ref_rejected = sequence_logps(
+                    rr_sum, _, rr_mean = sequence_logprobs(
                         self.ref_fn(self.ref_model, rejected_t),
                         rejected_t.input_ids,
                         rejected_t.loss_mask,
                     )
-            if cfg.dpo_length_normalize:
-                pc = pc / chosen_t.loss_mask.sum(-1).clamp(min=1.0)
-                pr = pr / rejected_t.loss_mask.sum(-1).clamp(min=1.0)
-                if ref_chosen is not None:
-                    ref_chosen = ref_chosen / chosen_t.loss_mask.sum(-1).clamp(min=1.0)
-                    ref_rejected = ref_rejected / rejected_t.loss_mask.sum(-1).clamp(min=1.0)
+                    ref_chosen = rc_mean if cfg.dpo_length_normalize else rc_sum
+                    ref_rejected = rr_mean if cfg.dpo_length_normalize else rr_sum
             return dpo_loss(
                 pc,
                 pr,

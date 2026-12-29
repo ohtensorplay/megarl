@@ -427,33 +427,10 @@ def _pack_indexed(
     max_tokens: int,
     alignment: int = 1,
 ) -> list[list[tuple[int, RLSample]]]:
-    """First-fit-decreasing token-budget packing over (original_index, sample)."""
-    if max_tokens <= 0:
-        raise ValueError("max_tokens must be positive")
-    if alignment <= 0:
-        raise ValueError("alignment must be positive")
+    """First-fit-decreasing token-budget packing delegated to ``megatrain.batch``."""
+    from megatrain.batch import pack_indexed_by_budget
 
-    ordered = sorted(indexed, key=lambda pair: pair[1].length, reverse=True)
-    groups: list[list[tuple[int, RLSample]]] = []
-    current: list[tuple[int, RLSample]] = []
-    current_len = 0
-    for index, sample in ordered:
-        candidate_len = max(current_len, sample.length)
-        aligned = ((candidate_len + alignment - 1) // alignment) * alignment
-        if current and aligned * (len(current) + 1) > max_tokens:
-            groups.append(current)
-            current, current_len = [], 0
-            candidate_len = sample.length
-            aligned = ((candidate_len + alignment - 1) // alignment) * alignment
-        if aligned * 1 > max_tokens:
-            raise ValueError(
-                f"sample of length {sample.length} exceeds aligned token budget"
-            )
-        current.append((index, sample))
-        current_len = candidate_len
-    if current:
-        groups.append(current)
-    return groups
+    return pack_indexed_by_budget(indexed, max_tokens=max_tokens, alignment=alignment)
 
 
 def _pack_groups(
@@ -538,6 +515,26 @@ def pack_balanced(
         alignment=alignment,
     )
     return [[batch for batch, _ in rank_batches] for rank_batches in ordered]
+
+
+def build_preference_pairs(
+    groups: Sequence[Sequence[RLSample]],
+) -> list[tuple[RLSample, RLSample]]:
+    """Pick the best/worst trajectory of each group as a chosen/rejected pair.
+
+    Groups without a strict reward spread carry no preference signal and are
+    dropped to match the zero-variance gate used by the RL controller.
+    """
+    pairs: list[tuple[RLSample, RLSample]] = []
+    for group in groups:
+        if len(group) < 2:
+            continue
+        best = max(group, key=lambda sample: float(sample.reward))
+        worst = min(group, key=lambda sample: float(sample.reward))
+        if float(best.reward) <= float(worst.reward):
+            continue
+        pairs.append((best, worst))
+    return pairs
 
 
 def collate_preference_pairs(

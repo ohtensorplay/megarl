@@ -48,7 +48,7 @@ def test_filesystem_transport_uses_binary_frames(tmp_path):
     base, current, delta = snapshots()
     transport = FileSystemTransport(tmp_path)
     transport.send(delta, "v4")
-    assert (tmp_path / "v4" / "delta.mgdp").exists()
+    assert (tmp_path / "v4" / "delta.mgws").exists()
     assert apply_delta(base, transport.receive("v4")).digest == current.digest
 
 

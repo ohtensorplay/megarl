@@ -17,6 +17,7 @@ from typing import Sequence
 
 from .batching import (
     RLSample,
+    build_preference_pairs,
     collate_preference_pairs,
     from_trajectory,
     pack_with_order,
@@ -26,7 +27,6 @@ from .contracts import RolloutRequest, SamplingParams, TrajectoryRecord
 from .dataplane import InProcessPayloadStore, LeasedPayloadQueue
 from .controller import ControllerConfig, Prompt, StepResult, Trainer
 from .controller import compute_advantages
-from .dpo import build_preference_pairs
 from .observability import Telemetry
 from .reward import has_signal, score_group
 
@@ -85,11 +85,7 @@ class AsyncController:
         self.telemetry = telemetry or Telemetry()
         self.weight_path = weight_path
         self.weight_sync = weight_sync
-        self.offpolicy_budget = (
-            config.max_offpolicy_tokens
-            if config.max_offpolicy_tokens is not None
-            else config.max_staleness
-        )
+        self.offpolicy_budget = int(config.max_offpolicy_tokens)
         self.budget = StalenessBudget(
             self.offpolicy_budget, config.consumer_batch_size, config.concurrency
         )

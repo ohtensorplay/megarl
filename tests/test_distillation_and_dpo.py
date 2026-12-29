@@ -6,12 +6,18 @@ import pytest
 import tensorplay as tp
 import tensorplay.nn.functional as F
 
-from megarl.batching import collate, collate_preference_pairs, from_trajectory
+from megatrain.alignment import dpo_loss, sequence_logprobs
+
+from megarl.batching import (
+    build_preference_pairs,
+    collate,
+    collate_preference_pairs,
+    from_trajectory,
+)
 from megarl.contracts import TrajectoryRecord
-from megarl.dpo import DPO_LOSS_TYPES, build_preference_pairs, dpo_loss, sequence_logps
 from megarl.kl import KL_ESTIMATORS, approx_kl
 from megarl.losses import LOSS_TYPES, TensorBatch, policy_loss
-from megarl.trainer import TensorPlayTrainer, TrainerConfig
+from megarl.trainer import DPO_LOSS_TYPES, TensorPlayTrainer, TrainerConfig
 
 
 class TinyPolicy(tp.nn.Module):
@@ -135,7 +141,7 @@ def test_dpo_loss_prefers_the_correct_pair(loss_type):
     assert chosen.grad is not None and rejected.grad is not None
     assert float(chosen.grad[0]) < 0  # increase chosen logp
     assert float(rejected.grad[0]) > 0  # decrease rejected logp
-    assert {"loss", "reward_accuracy", "reward_margin"} <= set(diag)
+    assert {"reward_accuracy", "reward_margin"} <= set(diag)
     assert float(diag["reward_accuracy"].detach()) == 1.0
 
 
@@ -168,7 +174,7 @@ def test_sequence_logps_sums_only_response_tokens():
     logits = tp.zeros((1, 4, 8), dtype=tp.float32)
     token_ids = tp.tensor([[1, 2, 3, 4]])
     mask = tp.tensor([[0.0, 0.0, 1.0, 1.0]])
-    logp = sequence_logps(logits, token_ids, mask)
+    logp, _, _ = sequence_logprobs(logits, token_ids, mask)
     assert math.isclose(float(logp[0]), 2 * math.log(1 / 8), abs_tol=1e-6)
 
 

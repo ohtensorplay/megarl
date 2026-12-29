@@ -5,7 +5,7 @@ experts stacked along dim 0 in FP8 (E4M3/E5M2) or NVFP4 (E2M1). Shipping FP16
 bytes between them wastes the bandwidth this project exists to save. This module
 quantizes a :class:`~megarl.weights.WeightSnapshot` into that final rollout
 coordinate system, diffs in quantized space (so unchanged blocks cost nothing),
-and streams a versioned, checksummed ``MGDQ`` frame.
+and streams a versioned, checksummed ``WeightDeltaStream`` (``MGWS`` v1) frame.
 
 Nothing here is a stub: FP8 uses TensorPlay's native blockwise scale kernels;
 NVFP4 uses the E2M1 value table with E4M3 block scales and a per-tensor global

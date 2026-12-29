@@ -121,7 +121,7 @@ cargo test --manifest-path rust/Cargo.toml --workspace --exclude megarl-rs -j 4
 import asyncio
 from megarl import AsyncController, AsyncControllerConfig, Prompt, WeightDeltaStream
 
-config = AsyncControllerConfig(max_staleness=4, group_size=8)
+config = AsyncControllerConfig(max_offpolicy_tokens=4, group_size=8)
 controller = AsyncController(
     config,
     rollout=my_rollout,
@@ -139,7 +139,7 @@ results = asyncio.run(controller.run([Prompt(1, [128000, 872])], steps=100))
 | --- | --- |
 | `src/megarl/contracts.py`, `control.py` | MGRL v1 control frames & Rust-backed staleness/version/lease handles |
 | `src/megarl/controller.py`, `async_controller.py` | Sync and async RL orchestration loops |
-| `src/megarl/trainer.py`, `dpo.py`, `losses/` | `TensorPlayTrainer` (reusing `megaTrain.StepExecutor`), policy losses, DPO delegation |
+| `src/megarl/trainer.py`, `losses/` | `TensorPlayTrainer` (reusing `megaTrain.StepExecutor` & `megatrain.alignment`), policy losses |
 | `src/megarl/weight_stream.py`, `weights.py`, `quant.py`, `gpu_sync.py`, `rdma.py`, `moe.py` | Canonical `WeightDeltaStream` (`MGWS` v1), sparse/quantized deltas, CUDA-IPC/NCCL/RDMA |
 | `src/megarl/lifecycle.py`, `hostmem.py`, `dataplane.py` | `UnifiedRuntimeLifecycle` (`TokenRuntime` + `GraphRuntime`), Layer 0 `pinned_host_alloc` pool, SHM data plane |
 | `src/megarl/rollout.py`, `trt_rollout.py`, `gateway.py`, `worker.py` | MegaInfer / TensorRT rollout adapters and shared Rust control-plane gateway client |

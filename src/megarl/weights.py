@@ -570,33 +570,6 @@ def tensor_states_to_tensors(tensors) -> dict:
     return out
 
 
-def _serialize_delta(delta: WeightDelta) -> dict:
-    """Legacy JSON form, kept for tooling compatibility."""
-    return {
-        "from_version": delta.from_version,
-        "to_version": delta.to_version,
-        "digest": delta.digest,
-        "changes": [
-            {"name": c.name, "ranges": [[o, ch.hex()] for o, ch in c.ranges]}
-            for c in delta.changes
-        ],
-    }
-
-
-def _deserialize_delta(raw: dict) -> WeightDelta:
-    return WeightDelta(
-        raw["from_version"],
-        raw["to_version"],
-        tuple(
-            TensorDelta(
-                c["name"], tuple((o, bytes.fromhex(ch)) for o, ch in c["ranges"])
-            )
-            for c in raw["changes"]
-        ),
-        raw["digest"],
-    )
-
-
 def apply_weight_delta_to_rollout(
     rollout,
     delta: WeightDelta,
@@ -845,13 +818,13 @@ class FileSystemTransport:
     def send(self, delta: WeightDelta, destination: str) -> None:
         path = self.root / destination
         path.mkdir(parents=True, exist_ok=True)
-        target = path / "delta.mgdp"
-        tmp = path / ".delta.mgdp.tmp"
+        target = path / "delta.mgws"
+        tmp = path / ".delta.mgws.tmp"
         tmp.write_bytes(serialize_delta(delta))
         tmp.replace(target)
 
     def receive(self, source: str) -> WeightDelta:
-        return deserialize_delta((self.root / source / "delta.mgdp").read_bytes())
+        return deserialize_delta((self.root / source / "delta.mgws").read_bytes())
 
 
 class SharedMemoryTransport:
