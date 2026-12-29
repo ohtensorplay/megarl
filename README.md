@@ -1,19 +1,18 @@
 <div align="center">
-  <img src="brand/assets/github-banner-1280x320.png" alt="megaRL — Learning in motion. RL post-training infrastructure by TensorPlay" width="1000">
+  <img src="brand/assets/github-banner-1280x320.png" alt="megaRL — Learning in motion. OrchestrationRuntime for TensorPlay Mega" width="1000">
 
-  <p><strong>RL post-training infrastructure of the <a href="https://www.tensorplay.cn/">TensorPlay Mega</a> ecosystem.</strong><br><sub>Travel light. Reach the frontier.</sub></p>
+  <p><strong>RL post-training orchestration runtime (<code>OrchestrationRuntime</code>) of the <a href="https://www.tensorplay.cn/">TensorPlay Mega</a> ecosystem.</strong><br><sub>Travel light. Reach the frontier.</sub></p>
 
 <p>
   <a href="https://www.tensorplay.cn/projects/megarl">Website</a> ·
   <a href="https://www.tensorplay.cn/docs/">Docs</a> ·
   <a href="https://mega.tensorplay.cn/">MegaHub</a> ·
   <a href="#about">About</a> ·
-  <a href="#-built-on-tensorplay">Built on TensorPlay</a> ·
-  <a href="#-key-features">Key Features</a> ·
-  <a href="#-architecture">Architecture</a> ·
-  <a href="#-quick-start">Quick Start</a> ·
-  <a href="#-repository-layout">Repository Layout</a> ·
-  <a href="#-documentation">Documentation</a> ·
+  <a href="#ecosystem-layers">Ecosystem</a> ·
+  <a href="#key-features">Key Features</a> ·
+  <a href="#architecture">Architecture</a> ·
+  <a href="#quick-start">Quick Start</a> ·
+  <a href="#repository-layout">Layout</a> ·
   <a href="./CONTRIBUTING.md">Contributing</a>
 </p>
 
@@ -25,10 +24,7 @@
 <p>
   <img src="https://img.shields.io/badge/python-%E2%89%A53.12-23347A?style=flat-square&logo=python&logoColor=white" alt="Python 3.12+">
   <img src="https://img.shields.io/badge/rust-stable-23347A?style=flat-square&logo=rust&logoColor=white" alt="Rust stable">
-  <img src="https://img.shields.io/badge/platform-Linux-23347A?style=flat-square" alt="Linux">
-  <a href="https://github.com/ohtensorplay/megarl/stargazers"><img src="https://img.shields.io/github/stars/ohtensorplay/megarl?style=flat-square&label=stars" alt="stars"></a>
-  <a href="https://github.com/ohtensorplay/megarl/actions/workflows/lint.yml"><img src="https://github.com/ohtensorplay/megarl/actions/workflows/lint.yml/badge.svg" alt="Lint"></a>
-  <a href="https://github.com/ohtensorplay/megarl/actions/workflows/test.yml"><img src="https://github.com/ohtensorplay/megarl/actions/workflows/test.yml/badge.svg" alt="Tests"></a>
+  <img src="https://img.shields.io/badge/platform-Linux-23347A?style=flat-square&logo=linux&logoColor=white" alt="Linux">
   <a href="./LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-23347A?style=flat-square" alt="License: Apache-2.0"></a>
 </p>
 
@@ -38,365 +34,131 @@
 
 ## About
 
-megaRL is the **RL post-training layer** of the TensorPlay ecosystem. It turns
-a policy model into a training loop that is asynchronous by default, keeps
-tensors out of the control plane, and treats the *version of every generated
-token* as a first-class value.
+**megaRL** is the Layer 1 RL post-training orchestration runtime (`OrchestrationRuntime`) of the TensorPlay Mega ecosystem. It runs asynchronous RL loops with token-level policy versioning, staleness-bounded admission, an out-of-band data plane, and a unified binary weight-delta stream — while delegating shared control-plane infrastructure to Plane 0.5 [`megaControlPlane`](https://github.com/ohtensorplay/megacontrolplane), training execution to [`megaTrain`](https://github.com/ohtensorplay/megatrain), and domain/paper workflows (all 10 dLLM algorithms, CUA/Embodied/Locomotion environments) to Layer 3 [`megaRecipe`](https://github.com/ohtensorplay/megarecipe).
 
-The design follows one boundary: **Rust is the spine, Python is the brain.**
+The architecture enforces one clean boundary: **shared Rust control plane (`megaControlPlane`), lean Python orchestration (`megaRL`), unified training step (`megaTrain.StepExecutor`), and Layer 0 TensorPlay substrate.**
 
-| Layer | Language | Responsibility |
+> Requirements: Linux · Python ≥ 3.12 · stable Rust toolchain. Real rollout/training requires an accelerator (CUDA, ROCm, MetaX, NPU, MUSA, MLU, GCU); the unit test suite runs on CPU. Zero third-party ML framework dependencies.
+
+---
+
+## Ecosystem Layers
+
+| Layer | Repository | Responsibility |
 | --- | --- | --- |
-| Control & data plane, weight-sync coordinator, rollout gateway, wire protocol, metrics | Rust | scheduling, versions, leases, zero-copy transport |
-| Model definition, loss / advantage, optimizer, reward-model forward, algorithm iteration | Python | research productivity |
-| Kernels, autograd DAG, compiler, device plugins | TensorPlay C++ | unchanged |
-
-The dominant cost in RL post-training is orchestration and data movement —
-serialization, rank-0 full gathers, straggler GPU idle, and full weight
-conversion — not training compute. megaRL targets that bottleneck with a narrow
-control surface and a versioned wire format, while leaving all algorithmic
-semantics in Python.
-
-> Requirements: Linux · Python ≥ 3.12 · a stable Rust toolchain. A GPU is
-> needed for real rollout/training; the full unit-test suite runs on CPU.
+| **Layer 0** | [TensorPlay](https://github.com/bluemoon-o2/TensorPlay) | Core runtime, `tensorplay.ops.mega` (13 ops incl. `pinned_host_alloc`), `tp.accelerator.Graph()`, `SlabPagedCache`/VMM, Stax compiler, in-process `tensorplay.serve.GraphRuntime` |
+| **Plane 0.5** | [megaControlPlane](https://github.com/ohtensorplay/megacontrolplane) + [tensorplay-observability](https://github.com/ohtensorplay/tensorplay-observability) | Shared Rust gateway, auth, routing, admission, leases, MGLM/MGRL framing + cross-language telemetry & `tp_observability.search` evidence ledger |
+| **Layer 1 (`OrchestrationRuntime`)** | **megaRL** (this repo) | Async/sync RL controllers, token-level versioning, `WeightDeltaStream` (`MGWS` v1), `UnifiedRuntimeLifecycle`, RL policy losses, reward routing, agentic `TokenSessionTree` & Co-Fork |
+| **Layer 1 (`TrainRuntime` / `TokenRuntime`)** | [megaTrain](https://github.com/ohtensorplay/megatrain) · [MegaInfer](https://github.com/ohtensorplay/megainfer) | Canonical `StepExecutor`, `ParallelPlan`, DCP checkpoints, alignment losses; continuous-batching KV rollout engine |
+| **Layer 2** | [megaModel](https://github.com/ohtensorplay/megamodel) | Pure stdlib specs (`mega_spec`) + modular `nn.Module` library (`mega_models`) |
+| **Layer 3** | [megaRecipe](https://github.com/ohtensorplay/megarecipe) | All 10 dLLM RL algorithms (`mega_recipes.dllm`) and CUA/Embodied/Locomotion RL environments (`mega_recipes.rl_envs`) |
 
 ---
 
-## 🧱 Built on TensorPlay
+## Key Features
 
-| Layer | Project | Responsibility |
-| --- | --- | --- |
-| **RL post-training** | **megaRL** | Async control plane, staleness budget, rollout gateway, delta weight fabric |
-| **Training core** | [megaTrain](https://github.com/ohtensorplay/megatrain) | Optimizers, FSDP / compile / AMP, checkpoint & RNG restore, update steps |
-| **Rollout engine** | [MegaInfer](https://github.com/ohtensorplay/megainfer) | Model execution, continuous batching, KV cache, logprobs, serving gateway |
-| **Tensor & kernel foundation** | [TensorPlay](https://github.com/bluemoon-o2/TensorPlay) | Tensor runtime, operator dispatch, kernels, serialization, device abstraction |
-| **Compiler backends** (optional) | [tensorplay-tensorrt](https://github.com/ohtensorplay/tensorplay-tensorrt) and others | Compilation and backend acceleration |
-
-TensorPlay's in-tree backends (CUDA / ROCm / MetaX C550) and `PrivateUse1`
-device plugins (MLU / NPU / MUSA / GCU) let megaRL target heterogeneous
-accelerators without rewriting the control plane — verified end-to-end with
-closed-loop GRPO (`MegaInfer` rollout → math verifier → `megaTrain` LoRA
-update) on ARM64 MetaX C550.
+- **Unified Training Execution (`megaTrain.StepExecutor`)** — `TensorPlayTrainer` delegates AMP/autocast, microbatch `no_sync` accumulation, `GradScaler`, gradient clipping, EMA, DPO (`megatrain.alignment`), and varlen token-budget packing (`megatrain.batch`) directly to `megaTrain`, keeping only RL policy losses, staleness masking, adaptive KL, and critic checkpoint artifacts inside `megaRL`.
+- **Shared Plane 0.5 Rust Control Plane (`megaControlPlane`)** — `rust/crates/{control,registry,transport,protocol,gateway,reward-service}` delegate framing, admission (`StalenessBudget`, `TokenBucketRateLimiter`, `AsyncPacer`, `TokenSlotSemaphore`, `VersionLedger`), monotonic `ModelRegistry`, `LeaseTable`/RDMA shards, constant-time SHA-256 Bearer `AuthState`, Prometheus rendering, and optional `/v1/vision/infer` + `/v1/graph/*` routes directly to `megaControlPlane`.
+- **One Canonical Weight Sync Protocol (`WeightDeltaStream`, `MGWS` v1)** — `src/megarl/weight_stream.py` unifies full/partial tensor snapshots (`tensor`), sparse byte-range diffs (`delta`), quantized FP8/NVFP4 stacked-expert deltas (`quant_delta`), and zero-copy CUDA-IPC/NCCL/RDMA descriptors (`gpu_handle`) into one versioned, SHA-256-verified binary wire format.
+- **Unified Runtime Lifecycle (`UnifiedRuntimeLifecycle`)** — coordinates epoch-guarded `pause`/`drain`/`sleep`/`wake` across both `TokenRuntime` (`MegaInfer`) and `GraphRuntime` (`tensorplay.serve`) so colocated multimodal RL frees and restores device memory atomically.
+- **Zero-Dependency Pinned Host Memory (`tensorplay.ops.mega.pinned_host_alloc`)** — `src/megarl/hostmem.py` recycles pinned host staging buffers natively through TensorPlay Layer 0 with zero external framework imports.
+- **Token-Level Versioning & Staleness Admission** — every token carries `(policy_version, processed_logprob, sampling_params)`; partial rollouts and in-flight weight updates stay mathematically valid under a single `max_staleness` capacity budget.
+- **RL Policy Losses & Importance Correction** — GRPO, BNPO, Dr.GRPO, DAPO, GSPO, PPO (GAE + value clip), CISPO, SAPO, LUSPO, VESPO, reverse-KL/OPD (`policy_loss`), selectable k1/k2/k3/low-var KL estimators, train/inference logprob IS correction (`corrections.py`), and DPO via `megatrain.alignment`.
+- **Agentic RL & Open Environment Protocols** — `TokenSessionTree`, `AgentLoop`, `CoForkCoordinator`, `TokenSessionProxy` (Token-First / OpenAI / Anthropic), `ACPClient`, plus decoupled `OpenEnvBackend`, `MCPEnvBackend`, and `E2BSandboxBackend` (E2B / AgentENV).
+- **Unified Observability & Offline Evidence Search** — `src/megarl/observability.py` and `src/megarl/search.py` delegate directly to Plane 0.5 `tensorplay-observability` (`tp_observability.search.EvidenceSearch`, `seal_evidence_lock`, `load_locked_entry`) plus Prometheus `/metrics` and Grafana assets.
+- **Decoupled Domain Recipes (`megaRecipe`)** — all 10 dLLM RL algorithms (`agrpo`, `continuous`, `dopsd`, `gdsd`, `justgrpo`, `process`, `purl`, `remarl`, `t3d`, `tips`) and domain RL environments (`cua_env`, `embodied_env`, `locomotion`) live in Layer 3 [`megaRecipe`](https://github.com/ohtensorplay/megarecipe) (`mega_recipes.dllm`, `mega_recipes.rl_envs`).
 
 ---
 
-## ✨ Key Features
-
-- **Token-level versioning** — every trajectory token carries
-  `(policy_version, processed_logprob, sampling_params)`. Partial rollouts and
-  in-flight weight updates stay mathematically usable instead of being labelled
-  as one coarse trajectory version.
-- **One staleness budget** — a single typed knob (`max_staleness`) with
-  capacity-based admission, instead of config sprawl.
-- **Out-of-band data plane** — the controller sees metadata only; tensor
-  payloads travel through leased handles over shared memory / RDMA. No Ray
-  tensor serialization and no GIL tax on the control path.
-- **Delta-first, shard-local weight sync** — convert once on the trainer side
-  into final rollout coordinates and transfer only changed bytes; no rank-0
-  full staging and no global synchronization barrier.
-- **Rollout as a service, plus an embedded fast path** — a Rust axum gateway
-  with sticky routing for prefix locality by default; in-process megaInfer
-  `Engine.step()` consumption for single-node experiments. Per-token logprobs
-  are preserved across both paths, with alignment guards that refuse malformed
-  importance ratios.
-- **Narrow backend traits** — `RolloutService`, `WeightTransport` and
-  `RewardFn` are replaceable through small typed configs with stable semantics.
-- **Fully asynchronous controller** — generation, reward and training overlap;
-  long-tail requests support `abort | wait | keep` pause modes; zero-variance
-  groups are dropped and refilled rather than wasting a forward/backward pass.
-- **Next-gen Agentic RL (Token-first + Co-Fork + open-source env backends)** —
-  `TokenSessionTree` and `AgentLoop` keep exact sampled tokens, logprobs,
-  per-token policy versions, and MoE `routed_experts` across turns without
-  re-tokenization; `CoForkCoordinator` binds KV prefixes with
-  `ForkableEnvBackend` microVM snapshots (`kvcache-ai/AgentENV` / E2B);
-  `OpenEnvBackend` and `MCPEnvBackend` plug directly into OpenEnv and MCP
-  ecosystems; `TokenSessionProxy` (Token-First / OpenAI / Anthropic) and
-  `ACPClient` (JSON-RPC 2.0 over stdio) bridge external coding agents with
-  explicit CLEAN/REALIGN/FORK drift handling. See
-  [devdocs/env-backends.md](devdocs/env-backends.md) and
-  [devdocs/agentic-rl.md](devdocs/agentic-rl.md).
-- **Next-gen Embodied RL (RUA + Flow-VLA + World Model + Legged/WBC)** —
-  frequency-tiered with zero simulator or robot-SDK dependencies: System 2
-  connects `RUAHarnessEnvBackend` (tool allowlists + typed-job safety gating)
-  to `AgentLoop` / `CoForkCoordinator` / `ACPClient`; System 1 promotes
-  continuous flow-matching RL to the cross-modal `megarl.flow` package
-  (`ActionFlowGenerator`, Flow-GRPO / DiffNFT) alongside process-isolated
-  `SimRPCEnvBackend`, `WorldModelEnvBackend`, and `HILCorrectionBuffer`;
-  System 0.5 adds `megarl.locomotion` (`VectorizedControlEnv`, timeout-bootstrapped
-  GAE `OnPolicyRolloutStorage`, KL-adaptive PPO, symmetry augmentation, and
-  privileged Teacher→Student distillation) for 50–500 Hz legged and whole-body
-  control.
-- **Next-gen CUA 2.0 (Multimodal Computer-Use RL)** — zero OS/browser driver
-  dependencies in core: Rust `AgentTrajectory.media_attachments` carries
-  out-of-band screenshot handles with hard visual-mask invariants
-  (`loss_mask == 0`), integrated end-to-end across `TokenSessionTree`,
-  `AgentLoop`, `batching.collate` (`modality_mask`), and `CoForkCoordinator`
-  (KV prefix × desktop/VM snapshot branching); `CUAHarnessEnvBackend` &
-  `DesktopRPCEnvBackend` (unified OSWorld/CUA-Gym/Playwright session protocol +
-  `cua-bench-rl` compatibility + `cua-driver` MCP) combine multi-dialect action
-  parsing, SHA-256 manifest-locked coordinate projection, fail-closed
-  `CUASafetyPolicy`, sliding visual-window deduplication, RLVR grounding and
-  trajectory rewards, and Agent-S3 `BehaviorBestOfNSelector` (bBoN selection +
-  DPO pair mining). See [devdocs/cua-rl.md](devdocs/cua-rl.md).
-- **Diffusion LM RL (dLLM)** — GRPO-style RL for masked and block diffusion
-  language models via d1's one-step log-prob estimator and wd1's ratio-free
-  objective; deterministic prompt-mask canvas, `mean`/`mean_loo`
-  parameterisations, MegaInfer rollout adapter, per-step denoising-trajectory
-  recording/replay with an out-of-band payload store, sync + async controllers,
-  continuous Flow-GRPO / DiffNFT objectives for flow-matching generators,
-  JustGRPO (ICML 2026 Flexibility Trap) with exact AR likelihood and top-entropy
-  fast mode, AGRPO (ICML 2026 amortized step-level GRPO) with unbiased MC
-  timestep estimation, GDSD (likelihood-free guided denoiser
-  self-distillation), dOPSD (trajectory-privileged on-policy
-  self-distillation), T3D (few-step trajectory self-distillation via DDO),
-  TIPS (arXiv 2610.22099, tiny inference-time visibility policy), ReMaRL
-  (arXiv 2611.22576, learned remasking with Plackett–Luce position policy) and
-  PURL (arXiv 2611.11551v1, joint unmask/edit/token likelihood), all under the
-  namespaced `megarl.dllm.algorithms.<algorithm>` packages, a learned process
-  value head with stepwise GAE, and a trainer path that reuses the versioned
-  wire contract unchanged. Real-checkpoint GPU smoke scripts are included.
-  See [devdocs/dllm-rl.md](devdocs/dllm-rl.md).
-- **Reward & algorithm toolkit** — one production implementation per algorithm:
-  GRPO, BNPO, Dr.GRPO, DAPO, PPO (GAE + value clip), CISPO, SAPO, LUSPO,
-  VESPO and reverse-KL distillation (`reverse_kl` / `opd`) behind
-  `policy_loss`; selectable k1/k2/k3/low-var KL estimators, orthogonal OPD
-  advantage penalty (`opd_kl_coef`, slime/SkyRL recipe), and DPO (sigmoid/cDPO
-  / IPO with optional reference model) through `dpo_update`; group/batch/none
-  reward scaling, RLOO and REINFORCE baselines, token-budget packing with
-  `cu_seqlens`, a batched model-based reward pool, external verifiers and a
-  multimodal collator.
-- **Four-signal observability** — Prometheus `/metrics` (counters, gauges, real
-  histograms), optional OTLP metrics/traces, single-line JSON logs and training
-  trackers. RL event semantics live in megaRL; primitives come from the shared
-  `tensorplay-observability` package. See
-  [devdocs/observability.md](devdocs/observability.md).
-- **Production reward plane (Rust)** — semantic math verification (`1/2` ≡
-  `0.5` ≡ `\frac{1}{2}`), code execution under hard CPU/memory/time limits with
-  process-group kill, domain routing and a bounded retrying pool.
-- **Train/inference logprob correction** — TRL-style token/sequence truncate or
-  mask modes neutralize the vLLM ↔ trainer logprob gap before the importance
-  ratio is formed; `sampling_logprobs` travel in the versioned wire contract.
-- **Quantized weight fabric** — FP8/NVFP4 deltas in the rollout's final
-  stacked-expert layout, checksummed `MGDQ` frames, and moment-free stateless
-  Adam checkpoints.
-- **Versioned LoRA adapters** — immutable per-version publishes, load-before-
-  version-bump activation and staleness-aware GC for in-flight requests.
-- **Real checkpoint/resume** — atomic `LATEST` pointer over immutable version
-  directories, a SHA-256 manifest, optimizer state and RNG restoration.
-- **Benchmarkable** — `megarl-bench` prints JSON throughput for the Rust reward
-  plane; a multi-stage Dockerfile ships the compiled gateway and extension.
-
----
-
-## 🏗 Architecture
+## Architecture
 
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="./docs/images/architecture/megarl-arch-en-dark.png">
     <source media="(prefers-color-scheme: light)" srcset="./docs/images/architecture/megarl-arch-en-light.png">
-    <img src="./docs/images/architecture/megarl-arch-en-light.png" alt="megaRL Async RL Post-Training Architecture" width="100%">
+    <img src="./docs/images/architecture/megarl-arch-en-light.png" alt="megaRL OrchestrationRuntime Architecture" width="100%">
   </picture>
 </p>
 
-The authoritative design baseline, including rationale and known gaps in the
-upstream references, is [devdocs/architecture.md](devdocs/architecture.md).
+See [`devdocs/architecture.md`](devdocs/architecture.md) for the complete engineering design baseline.
 
 ---
 
-## 🚀 Quick Start
+## Quick Start
 
-### 1. Environment
-
-```bash
-python3.12 -m venv .venv && source .venv/bin/activate
-python -m pip install --upgrade pip
-```
-
-TensorPlay wheels are published on the project index. Set
-`PIP_EXTRA_INDEX_URL` when installing locally:
+### 1. Install
 
 ```bash
 python -m pip install -e ".[test]" \
   --extra-index-url https://download.tensorplay.cn/simple
 ```
 
-> **Shared development host:** do **not** run the command above (or plain
-> `maturin develop`) here — this machine imports TensorPlay from the source
-> checkout via a `.pth` file, and pip re-resolving the wheel breaks the
-> environment (`libnccl.so.2`). See
-> [`devdocs/local-environment.md`](devdocs/local-environment.md) for the rule,
-> verification command and recovery steps.
-
-The editable install builds the PyO3/maturin extension. Build the Rust gateway
-binary separately if you want to run the HTTP end-to-end tests:
+Optional extras:
 
 ```bash
-cargo build --manifest-path rust/Cargo.toml -p megarl-rs --bin megarl-gateway
+python -m pip install -e ".[rollout]"     # embedded MegaInfer rollout
+python -m pip install -e ".[env]"         # OpenEnv + MCP + E2B/AgentENV
+python -m pip install -e ".[otel]"        # OTLP metrics & traces
 ```
 
-To use the embedded MegaInfer rollout backend, install the `rollout` extra (or a
-matching `megainfer-server` for the service path):
+Build the Rust gateway and reward router binaries:
 
 ```bash
-python -m pip install -e ".[rollout]"
+cargo build --manifest-path rust/Cargo.toml -p megarl-rs --bin megarl-gateway -j 4
+cargo build --manifest-path rust/Cargo.toml -p megarl-reward-service --bin megarl-reward-router -j 4
 ```
 
-### 2. Verify the install
+### 2. Verify
 
 ```bash
 ruff check src tests
 python -m pytest tests -q
-cargo check --manifest-path rust/Cargo.toml --locked
-cargo test --manifest-path rust/Cargo.toml --locked
+cargo test --manifest-path rust/Cargo.toml --workspace --exclude megarl-rs -j 4
 ```
 
-Measure the Rust reward plane (JSON output, suitable for CI regression tracking):
-
-```bash
-cargo run --release --manifest-path rust/Cargo.toml --bin megarl-bench -- 4096 8
-```
-
-Build the production image (gateway + compiled extension, non-root runtime):
-
-```bash
-docker build -t megarl:latest .
-docker run --rm -p 8080:8080 megarl:latest
-```
-
-### 3. Contracts and control primitives
-
-```python
-from megarl import (
-    RolloutRequest,
-    SamplingParams,
-    decode,
-    encode,
-    validate,
-)
-
-request = RolloutRequest(
-    request_id=1,
-    policy_version=0,
-    prompt_token_ids=[128000, 872, 29871],
-    max_new_tokens=128,
-    n=8,
-    sampling=SamplingParams(1.0, 1.0, 0, None, True, 0),
-    session_id=None,
-)
-validate(request)          # checks the Python mirror against the Rust struct
-frame = encode(request)    # versioned MGRL frame, metadata + handles only
-kind, message = decode(frame)
-assert kind == "RolloutRequest" and message == request
-```
-
-### 4. Drive a training loop
+### 3. Unified `WeightDeltaStream` (`MGWS` v1) & Async Loop
 
 ```python
 import asyncio
-from megarl.async_controller import AsyncController, AsyncControllerConfig
-from megarl.controller import Prompt
+from megarl import AsyncController, AsyncControllerConfig, Prompt, WeightDeltaStream
 
 config = AsyncControllerConfig(max_staleness=4, group_size=8)
 controller = AsyncController(
     config,
-    rollout=my_rollout,      # implements RolloutService
-    reward_fn=my_reward_fn,  # TrajectoryRecord -> float
-    trainer=my_trainer,      # implements Trainer.update
+    rollout=my_rollout,
+    reward_fn=my_reward_fn,
+    trainer=my_trainer,
 )
 results = asyncio.run(controller.run([Prompt(1, [128000, 872])], steps=100))
 ```
 
-Minimal, fully working implementations of all three roles live in
-`tests/test_controller.py` and `tests/test_async_controller.py`.
-
-### 5. Drive an agentic (multi-turn tool-use) loop
-
-```python
-from megarl import AgenticController, AgentConfig
-from megarl.controller import ControllerConfig, Prompt
-from megarl.tools import ToolRegistry, CALCULATOR_TOOL
-
-controller = AgenticController(
-    ControllerConfig(group_size=8, max_tokens_per_batch=8192),
-    rollout=my_rollout,                 # RolloutService (one turn per call)
-    tokenizer=my_tokenizer,             # encode(text) / decode(tokens)
-    registry=ToolRegistry([CALCULATOR_TOOL]),
-    reward_fn=my_agentic_reward_fn,  # AgentTrajectory -> float
-    trainer=my_trainer,
-    agent_config=AgentConfig(max_turns=8, max_total_tokens=4096),
-    max_workers=4,  # optional: run a GRPO group's episodes in parallel
-)
-result = controller.step([Prompt(1, [128000, 872])])
-controller.close()  # or use `with AgenticController(...) as controller:`
-```
-
-The loop keeps the exact sampled tokens/logprobs/versions per turn, appends tool
-observations with `loss_mask=0`, and feeds the episode through the same
-staleness-aware controller and trainer. Production knobs: canonical schemas are
-cached once, tool deadlines start at submission, `AgentConfig.strict=False`
-converts tool failures into error observations, and `max_workers`/`close()`
-provide bounded parallelism with deterministic cleanup. See
-`devdocs/agentic-rl.md`; working fakes live in `tests/test_agent.py`.
-
 ---
 
-## 📁 Repository Layout
+## Repository Layout
 
 | Path | Contents |
 | --- | --- |
-| `src/megarl/contracts.py` | Versioned MGRL wire contract, mirrored from Rust |
-| `src/megarl/control.py` | Rust-backed staleness budget, version ledger, lease table |
-| `src/megarl/controller.py`, `async_controller.py` | Sync and async training loops |
-| `src/megarl/agent.py`, `tools.py` | Agentic episode loop (backed by `TokenSessionTree`), tool schemas and controller adapters |
-| `src/megarl/env.py`, `session.py`, `bridge.py` | OpenEnv / MCP / E2B-AgentENV backends, token-first Co-Fork trees, and TokenSessionProxy / ACP bridge |
-| `src/megarl/rollout.py`, `gateway.py`, `worker.py` | MegaInfer adapter and Rust HTTP gateway |
-| `src/megarl/weights.py`, `rdma.py`, `moe.py`, `search.py` | Delta weight fabric, RDMA transport, MoE shards, and offline weight-sync search / `OptimizationEvidenceLock` loader |
-| `src/megarl/reward.py`, `losses/`, `batching.py` | Reward pool, GRPO/policy losses, token-budget packing |
-| `src/megarl/observability.py` | RL telemetry (incl. `search_trial` and `evidence_lock_*`) → shared `tensorplay-observability` metrics/tracking |
-| `grafana/` | Prometheus datasource, dashboard and alert rules |
-| `rust/crates/` | `protocol`, `control`, `transport`, `gateway`, `reward`, `agent` |
-| `devdocs/` | Accepted architecture baseline |
-| `refs/` | Pinned, read-only upstream references (`UPSTREAMS.md`) |
+| `src/megarl/contracts.py`, `control.py` | MGRL v1 control frames & Rust-backed staleness/version/lease handles |
+| `src/megarl/controller.py`, `async_controller.py` | Sync and async RL orchestration loops |
+| `src/megarl/trainer.py`, `dpo.py`, `losses/` | `TensorPlayTrainer` (reusing `megaTrain.StepExecutor`), policy losses, DPO delegation |
+| `src/megarl/weight_stream.py`, `weights.py`, `quant.py`, `gpu_sync.py`, `rdma.py`, `moe.py` | Canonical `WeightDeltaStream` (`MGWS` v1), sparse/quantized deltas, CUDA-IPC/NCCL/RDMA |
+| `src/megarl/lifecycle.py`, `hostmem.py`, `dataplane.py` | `UnifiedRuntimeLifecycle` (`TokenRuntime` + `GraphRuntime`), Layer 0 `pinned_host_alloc` pool, SHM data plane |
+| `src/megarl/rollout.py`, `trt_rollout.py`, `gateway.py`, `worker.py` | MegaInfer / TensorRT rollout adapters and `megaControlPlane`-backed Rust gateway client |
+| `src/megarl/agent.py`, `session.py`, `bridge.py`, `env.py`, `tools.py` | `TokenSessionTree`, `AgentLoop`, `CoForkCoordinator`, `TokenSessionProxy`, `ACPClient`, OpenEnv/MCP/E2B |
+| `src/megarl/reward.py`, `observability.py`, `search.py` | Reward pool, RL telemetry, and `tp_observability.search` delegation |
+| `rust/crates/` | Thin RL crates (`protocol`, `control`, `registry`, `transport`, `gateway`, `reward`, `reward-service`, `optimizer`, `agent`) wired to `megaControlPlane` |
+| `devdocs/` | Engineering architecture & subsystem design docs |
 
 ---
 
-## ✅ Implementation status
-
-Implemented: the versioned wire contract with cross-language drift checks;
-Rust control plane and PyO3 bindings; sync and async controllers; embedded
-MegaInfer rollout with per-token logprobs; reward verifiers and zero-variance
-filtering; GRPO loss on TensorPlay; delta weight fabric with SHA-256
-verification plus shared-memory and RDMA transports; batched reward pool and
-MoE shard conversion; multimodal trajectories; the Rust gateway with Prometheus
-metrics and Grafana dashboards;
-and backend probing.
-
-Hardware-dependent work remains: exercising the RDMA provider against a real
-NIXL/ibverbs fabric, and validating out-of-tree device plugins on MetaX / MLU /
-NPU hardware. Interfaces and fallbacks are in place; only the physical devices
-and fabric credentials are needed.
-
----
-
-## 📚 Documentation
+## Documentation
 
 - [Architecture baseline](devdocs/architecture.md)
-- [Agentic RL design and evidence](devdocs/agentic-rl.md)
 - [Observability: metrics, OTLP, logs and trackers](devdocs/observability.md)
-- [Gap-by-gap closure checklist](devdocs/gap-closure.md)
-- [Pinned upstream references](refs/UPSTREAMS.md) — required evidence for any benchmark claim
-- [Contributing guide](CONTRIBUTING.md) · [Code of Conduct](CODE_OF_CONDUCT.md) · [Security policy](SECURITY.md) · [Changelog](CHANGELOG.md)
-- [TensorPlay website](https://www.tensorplay.cn/) · [megaRL project page](https://www.tensorplay.cn/projects/megarl) · [MegaHub](https://mega.tensorplay.cn/) · [Community forum](https://forum.tensorplay.cn)
-- [TensorPlay](https://github.com/bluemoon-o2/TensorPlay) · [megaTrain](https://github.com/ohtensorplay/megatrain) · [MegaInfer](https://github.com/ohtensorplay/megainfer) · [ohtensorplay organization](https://github.com/ohtensorplay)
+- [Environment & sandbox backends](devdocs/env-backends.md)
+- [Contributing](CONTRIBUTING.md) · [Code of Conduct](CODE_OF_CONDUCT.md) · [Security](SECURITY.md) · [Changelog](CHANGELOG.md)
+- [TensorPlay](https://github.com/bluemoon-o2/TensorPlay) · [megaControlPlane](https://github.com/ohtensorplay/megacontrolplane) · [tensorplay-observability](https://github.com/ohtensorplay/tensorplay-observability) · [MegaInfer](https://github.com/ohtensorplay/megainfer) · [megaTrain](https://github.com/ohtensorplay/megatrain) · [megaModel](https://github.com/ohtensorplay/megamodel) · [megaRecipe](https://github.com/ohtensorplay/megarecipe)
 
----
+## License
 
-## Contributing & License
-
-Contributions are welcome — see [CONTRIBUTING.md](CONTRIBUTING.md) for setup
-and review expectations. megaRL is released under the
-[Apache License 2.0](LICENSE).
-
-<div align="center">
-  <p>megaRL is part of the <strong>TensorPlay Mega</strong> ecosystem — Travel light. Reach the frontier.</p>
-</div>
+Apache License 2.0.
