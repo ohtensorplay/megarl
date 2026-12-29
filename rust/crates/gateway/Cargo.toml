@@ -7,11 +7,13 @@ description = "Rust rollout HTTP gateway; Python GPU workers stay behind a versi
 
 [dependencies]
 axum = "0.8"
+base64 = "0.22"
 tokio = { version = "1", features = ["full"] }
 serde_json = "1"
 mega-cp-gateway = { workspace = true }
 mega-cp-observability = { workspace = true }
 mega-cp-protocol = { workspace = true }
+mega-cp-router = { workspace = true }
 megarl-protocol = { path = "../protocol" }
 megarl-control = { path = "../control" }
 megarl-registry = { path = "../registry" }

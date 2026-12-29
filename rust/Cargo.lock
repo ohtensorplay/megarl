@@ -600,6 +600,7 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
+ "sha2",
  "thiserror",
  "tokio",
 ]
@@ -608,8 +609,10 @@ dependencies = [
 name = "mega-cp-router"
 version = "0.1.0"
 dependencies = [
+ "mega-cp-protocol",
  "serde",
  "serde_json",
+ "tokio",
  "tracing",
 ]
 
@@ -633,9 +636,11 @@ name = "megarl-gateway"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "base64 0.22.1",
  "mega-cp-gateway",
  "mega-cp-observability",
  "mega-cp-protocol",
+ "mega-cp-router",
  "megarl-control",
  "megarl-protocol",
  "megarl-registry",

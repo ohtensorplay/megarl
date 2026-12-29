@@ -10,8 +10,13 @@ use axum::extract::{Path, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::{routing::{get, post}, Json, Router};
+use base64::Engine as _;
 use mega_cp_gateway::{graph_routes, prometheus_response, AuthState, GraphRuntimeBackend, HttpGraphBackend};
 use mega_cp_protocol::mgrl::{read_length_prefixed, write_length_prefixed};
+use mega_cp_protocol::transfer::TransferFrame;
+use mega_cp_router::transport::{
+    TcpTransportBackend, TransferReceipt, TransportBackend, TransportEndpoint, UdsTransportBackend,
+};
 use megarl_control::TokenBucketRateLimiter;
 use megarl_protocol::{
     decode, encode, validate_payload, Kind, LifecycleAction, LifecycleAck, LifecycleCommand,
@@ -987,6 +992,193 @@ pub async fn update_weights(
     .into_response()
 }
 
+/// POST /rollout/weights/stream — out-of-band binary `MGXF` v1 weight-refit
+/// streaming across rollout worker transport endpoints (`tcp` or `uds`).
+///
+/// Request JSON:
+/// ```json
+/// {
+///   "from_version": 1,
+///   "to_version": 2,
+///   "transport": "tcp",
+///   "target_endpoints": ["127.0.0.1:9100"],
+///   "tensors": [
+///     {"name": "layer.0.weight", "shape": [2, 2], "dtype": "fp16", "payload_b64": "..."}
+///   ]
+/// }
+/// ```
+pub async fn stream_weights(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(payload): Json<Value>,
+) -> Response {
+    if !state.authorized(&headers) {
+        state.metrics.auth_rejected.fetch_add(1, Ordering::Relaxed);
+        return (StatusCode::UNAUTHORIZED, Json(json!({"error": "unauthorized"}))).into_response();
+    }
+    let from_version = payload
+        .get("from_version")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let to_version = payload
+        .get("to_version")
+        .and_then(Value::as_u64)
+        .unwrap_or(from_version.saturating_add(1));
+    let transport_kind = payload
+        .get("transport")
+        .and_then(Value::as_str)
+        .unwrap_or("tcp");
+    if transport_kind != "tcp" && transport_kind != "uds" {
+        return bad_request("transport must be 'tcp' or 'uds'");
+    }
+    let target_endpoints: Vec<String> = match payload
+        .get("target_endpoints")
+        .and_then(Value::as_array)
+    {
+        Some(items) => items
+            .iter()
+            .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string))
+            .collect(),
+        None => return bad_request("target_endpoints is required"),
+    };
+    if target_endpoints.is_empty() {
+        return bad_request("target_endpoints must not be empty");
+    }
+    let raw_tensors = match payload.get("tensors").and_then(Value::as_array) {
+        Some(items) if !items.is_empty() => items,
+        _ => return bad_request("tensors must be a non-empty array"),
+    };
+
+    let mut frames: Vec<TransferFrame> = Vec::with_capacity(raw_tensors.len());
+    for (idx, tensor) in raw_tensors.iter().enumerate() {
+        let name = match tensor.get("name").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+            Some(name) => name.to_string(),
+            None => return bad_request(format!("tensors[{idx}].name is required")),
+        };
+        let shape: Vec<u64> = tensor
+            .get("shape")
+            .and_then(Value::as_array)
+            .map(|arr| arr.iter().filter_map(Value::as_u64).collect())
+            .unwrap_or_default();
+        let dtype = tensor
+            .get("dtype")
+            .and_then(Value::as_str)
+            .unwrap_or("fp16")
+            .to_string();
+        let b64 = match tensor.get("payload_b64").and_then(Value::as_str) {
+            Some(b64) => b64,
+            None => return bad_request(format!("tensors[{idx}].payload_b64 is required")),
+        };
+        let bytes = match base64::engine::general_purpose::STANDARD.decode(b64) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                return bad_request(format!("tensors[{idx}].payload_b64 invalid base64: {err}"));
+            }
+        };
+        let transfer_id = format!("refit-v{from_version}-to-v{to_version}-{idx}-{name}");
+        frames.push(TransferFrame::new_weight_chunk(
+            transfer_id,
+            to_version,
+            name,
+            shape,
+            dtype,
+            0,
+            bytes,
+        ));
+    }
+
+    let started = std::time::Instant::now();
+    let backend: Arc<dyn TransportBackend> = if transport_kind == "tcp" {
+        Arc::new(TcpTransportBackend::new(
+            state.worker_timeout,
+            state.max_frame_bytes,
+        ))
+    } else {
+        Arc::new(UdsTransportBackend::new(
+            state.worker_timeout,
+            state.max_frame_bytes,
+        ))
+    };
+    let shared_frames = Arc::new(frames);
+
+    let mut tasks = Vec::with_capacity(target_endpoints.len());
+    for target in target_endpoints.iter().cloned() {
+        let backend = Arc::clone(&backend);
+        let shared_frames = Arc::clone(&shared_frames);
+        let endpoint = if transport_kind == "tcp" {
+            TransportEndpoint::Tcp(target.clone())
+        } else {
+            TransportEndpoint::Unix(std::path::PathBuf::from(&target))
+        };
+        tasks.push(tokio::spawn(async move {
+            let mut ep_receipts: Vec<TransferReceipt> = Vec::with_capacity(shared_frames.len());
+            for frame in shared_frames.iter() {
+                match backend.send_frame(&endpoint, frame).await {
+                    Ok(receipt) => ep_receipts.push(receipt),
+                    Err(err) => return (target, Err(err.to_string())),
+                }
+            }
+            (target, Ok(ep_receipts))
+        }));
+    }
+
+    let mut receipts: Vec<TransferReceipt> = Vec::new();
+    let mut failures: Vec<Value> = Vec::new();
+    for (target, task) in target_endpoints.into_iter().zip(tasks) {
+        match task.await {
+            Ok((_, Ok(mut ep_receipts))) => receipts.append(&mut ep_receipts),
+            Ok((ep, Err(err))) => failures.push(json!({"endpoint": ep, "error": err})),
+            Err(err) => failures.push(json!({"endpoint": target, "error": format!("task join error: {err}")})),
+        }
+    }
+
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+    state.metrics.weight_reload_ms.store(elapsed_ms, Ordering::Relaxed);
+    state
+        .metrics
+        .weight_reload_total_ms
+        .fetch_add(elapsed_ms, Ordering::Relaxed);
+    state
+        .metrics
+        .weight_reload_max_ms
+        .fetch_max(elapsed_ms, Ordering::Relaxed);
+    state
+        .metrics
+        .weight_reload_transfer_ms
+        .store(elapsed_ms, Ordering::Relaxed);
+
+    if !failures.is_empty() {
+        state
+            .metrics
+            .errors
+            .fetch_add(failures.len() as u64, Ordering::Relaxed);
+        return (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({
+                "ok": false,
+                "transport": transport_kind,
+                "from_version": from_version,
+                "to_version": to_version,
+                "receipts": receipts,
+                "failures": failures,
+                "elapsed_ms": elapsed_ms,
+            })),
+        )
+            .into_response();
+    }
+
+    state.metrics.weight_reloads.fetch_add(1, Ordering::Relaxed);
+    Json(json!({
+        "ok": true,
+        "transport": transport_kind,
+        "from_version": from_version,
+        "to_version": to_version,
+        "receipts": receipts,
+        "elapsed_ms": elapsed_ms,
+    }))
+    .into_response()
+}
+
 /// Runtime worker registration. Authenticated: an untrusted client must not
 /// be able to redirect rollout traffic to an arbitrary address.
 pub async fn register_worker(
@@ -1434,6 +1626,7 @@ pub fn router_with_graph(
         .route("/metrics", get(prometheus_metrics))
         .route("/rollout/generate", post(generate))
         .route("/rollout/weights", post(update_weights))
+        .route("/rollout/weights/stream", post(stream_weights))
         .route("/rollout/pause", post(pause_rollout))
         .route("/rollout/resume", post(resume_rollout))
         .route("/rollout/lifecycle", get(rollout_lifecycle))
@@ -2242,5 +2435,144 @@ mod tests {
         assert_eq!(joined["phase"], "offloaded");
         assert_eq!(joined["epoch"], 7);
         assert_eq!(state.try_route(Some(0), None), None);
+    }
+
+    #[tokio::test]
+    async fn stream_weights_transfers_verified_frames_over_tcp() {
+        use mega_cp_protocol::transfer::sha256_hex;
+        use mega_cp_router::transport::TcpTransportServer;
+
+        let srv1 = TcpTransportServer::bind("127.0.0.1:0").await.unwrap();
+        let addr1 = srv1.local_addr().unwrap();
+        let srv2 = TcpTransportServer::bind("127.0.0.1:0").await.unwrap();
+        let addr2 = srv2.local_addr().unwrap();
+
+        let h1 = tokio::spawn(async move {
+            let f1 = srv1.accept_one().await.unwrap();
+            let f2 = srv1.accept_one().await.unwrap();
+            (f1, f2)
+        });
+        let h2 = tokio::spawn(async move {
+            let f1 = srv2.accept_one().await.unwrap();
+            let f2 = srv2.accept_one().await.unwrap();
+            (f1, f2)
+        });
+
+        let payload1 = vec![0x11u8; 4096];
+        let payload2 = vec![0x22u8; 2048];
+        let expected_sha1 = sha256_hex(&payload1);
+        let expected_sha2 = sha256_hex(&payload2);
+
+        let state = AppState::with_token(vec!["127.0.0.1:1".into()], Some("refit-secret".into()));
+        let app = router(state.clone());
+
+        // Missing auth must be rejected with 401.
+        let unauth_req = Request::builder()
+            .method("POST")
+            .uri("/rollout/weights/stream")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "from_version": 1,
+                    "to_version": 2,
+                    "transport": "tcp",
+                    "target_endpoints": [addr1],
+                    "tensors": [{"name": "w0", "shape": [2048], "dtype": "fp16", "payload_b64": base64::engine::general_purpose::STANDARD.encode(&payload1)}],
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let unauth_resp = app.clone().oneshot(unauth_req).await.unwrap();
+        assert_eq!(unauth_resp.status(), StatusCode::UNAUTHORIZED);
+
+        // Authorized fan-out across both TCP endpoints succeeds with SHA-256 receipts.
+        let req = Request::builder()
+            .method("POST")
+            .uri("/rollout/weights/stream")
+            .header("content-type", "application/json")
+            .header("authorization", "Bearer refit-secret")
+            .body(Body::from(
+                json!({
+                    "from_version": 3,
+                    "to_version": 4,
+                    "transport": "tcp",
+                    "target_endpoints": [addr1, addr2],
+                    "tensors": [
+                        {"name": "layers.0.qkv", "shape": [2048], "dtype": "fp16", "payload_b64": base64::engine::general_purpose::STANDARD.encode(&payload1)},
+                        {"name": "layers.0.mlp", "shape": [1024], "dtype": "fp16", "payload_b64": base64::engine::general_purpose::STANDARD.encode(&payload2)},
+                    ],
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = body_json(resp).await;
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["transport"], "tcp");
+        assert_eq!(body["from_version"], 3);
+        assert_eq!(body["to_version"], 4);
+        let receipts = body["receipts"].as_array().unwrap();
+        assert_eq!(receipts.len(), 4);
+        assert!(receipts.iter().any(|r| r["sha256"] == expected_sha1));
+        assert!(receipts.iter().any(|r| r["sha256"] == expected_sha2));
+        assert_eq!(state.metrics.weight_reloads.load(Ordering::Relaxed), 1);
+
+        let (r1_a, r1_b) = h1.await.unwrap();
+        let (r2_a, r2_b) = h2.await.unwrap();
+        assert_eq!(r1_a.payload, payload1);
+        assert_eq!(r1_b.payload, payload2);
+        assert_eq!(r2_a.payload, payload1);
+        assert_eq!(r2_b.payload, payload2);
+    }
+
+    #[tokio::test]
+    async fn stream_weights_transfers_verified_frames_over_uds() {
+        use mega_cp_protocol::transfer::sha256_hex;
+        use mega_cp_router::transport::UdsTransportServer;
+
+        let sock_path = std::env::temp_dir().join(format!(
+            "megarl-refit-{}-{}.sock",
+            std::process::id(),
+            now_ms()
+        ));
+        let srv = UdsTransportServer::bind(&sock_path).unwrap();
+        let handle = tokio::spawn(async move { srv.accept_one().await.unwrap() });
+
+        let payload = vec![0xABu8; 8192];
+        let expected_sha = sha256_hex(&payload);
+
+        let state = AppState::new(vec!["127.0.0.1:1".into()]);
+        let app = router(state.clone());
+        let req = Request::builder()
+            .method("POST")
+            .uri("/rollout/weights/stream")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "from_version": 9,
+                    "to_version": 10,
+                    "transport": "uds",
+                    "target_endpoints": [sock_path.to_string_lossy()],
+                    "tensors": [
+                        {"name": "lm_head.weight", "shape": [4096], "dtype": "bf16", "payload_b64": base64::engine::general_purpose::STANDARD.encode(&payload)},
+                    ],
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = body_json(resp).await;
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["transport"], "uds");
+        assert_eq!(body["receipts"][0]["sha256"], expected_sha);
+        assert_eq!(body["receipts"][0]["bytes_transferred"], 8192);
+        assert_eq!(state.metrics.weight_reloads.load(Ordering::Relaxed), 1);
+
+        let received = handle.await.unwrap();
+        assert_eq!(received.payload, payload);
+        assert_eq!(received.metadata["tensor_name"], "lm_head.weight");
+        let _ = std::fs::remove_file(&sock_path);
     }
 }
