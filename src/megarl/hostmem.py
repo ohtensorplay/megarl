@@ -1,81 +1,47 @@
-"""Recycled pinned host-memory pool for offload and weight-transfer staging.
+# Copyright 2026 TensorPlay Authors
+# SPDX-License-Identifier: Apache-2.0
+"""Recycled pinned host-memory pool backed by ``tensorplay.ops.mega.pinned_host_alloc``.
 
-Pinned host buffers are expensive to create: ``cudaHostRegister`` page-locks a
-range, and doing it on every offload/weight-sync step dominates the transfer
-time. This pool mirrors the production design of the pinned ROLL reference
-(``roll/distributed/store/host_mem_pool.py`` at ``601c2442``): exact-size
-``(numel, dtype)`` free lists, because offload cycles re-put the same tensor
-sizes every step and exact buckets avoid wasting locked pages; strong references
-to the registered base tensors by storage identity, because a garbage-collected
-registered range is undefined behaviour and a view's pointer must not be
-mistaken for a new allocation.
-
-Differences from the reference, all preserving the same contract:
-
-* storage-pointer identity (``untyped_storage().data_ptr()``) instead of
-  ``data_ptr()``, so FSDP-style views with nonzero storage offsets recycle the
-  owning base buffer;
-* an ``RLock`` so a controller thread and an offload thread may share a pool;
-* explicit ``close()`` to unregister at process teardown (ROLL deliberately
-  keeps the high-water mark resident for the worker's lifetime);
-* PyTorch is imported lazily, so importing the data plane does not require it.
-
-Callers that need a byte payload use :meth:`HostMemPool.alloc_bytes`, which
-returns a flat ``uint8`` CPU tensor suitable for direct H2D/RDMA writes.
+Eliminates third-party runtime dependencies for host page-locking: exact-size
+``(numel, dtype)`` free lists recycle TensorPlay CPU buffers across offload and
+weight-sync cycles while resolving slice views back to their owning base
+storage pointer.
 """
 
 from __future__ import annotations
 
 import threading
-from typing import TYPE_CHECKING, Dict, List, Optional, Set, Tuple
+from typing import Any
 
-if TYPE_CHECKING:
-    import torch
-    from torch import Tensor
+import tensorplay as tp
+from tensorplay.ops.mega import is_pinned_host_supported, pinned_host_alloc
 
-Bucket = Tuple[int, "torch.dtype"]
+Bucket = tuple[int, Any]
 _GIB = 1 << 30
 
 
-def _torch():
-    """Import PyTorch only when a pinned buffer is actually requested."""
-    try:
-        import torch
-    except ImportError as exc:  # pragma: no cover - depends on environment
-        raise RuntimeError(
-            "HostMemPool needs PyTorch for pinned host buffers; "
-            "install the 'pinned' extra"
-        ) from exc
-    return torch
-
-
-def _cuda_register_supported() -> bool:
-    """CUDA and ROCm builds both expose ``torch.cuda.is_available()``."""
-    try:
-        return bool(_torch().cuda.is_available())
-    except Exception:
-        return False
+def _is_pinned(buf: tp.Tensor) -> bool:
+    fn = getattr(buf, "is_pinned", None)
+    if callable(fn):
+        try:
+            return bool(fn())
+        except Exception:
+            return False
+    return False
 
 
 class HostMemPool:
-    """Exact-size pinned CPU buffers, recycled across offload/transfer cycles.
+    """Exact-size pinned CPU buffer pool backed by ``tensorplay.ops.mega``."""
 
-    ``enable_pinning=None`` (default) registers with ``cudaHostRegister`` on
-    CUDA/ROCm, falls back to the platform pinned allocator (e.g. NPU) and
-    finally to pageable memory. ``True`` requires successful pinning; ``False``
-    disables it, which keeps the recycling semantics testable without hardware.
-    Registration failure is fatal on CUDA/ROCm: silently falling back would
-    turn a DMA into a pageable copy and hide the real error.
-    """
-
-    def __init__(self, *, enable_pinning: Optional[bool] = None) -> None:
-        self._owned: Dict[int, "Tensor"] = {}
-        self._free: Dict[Bucket, List["Tensor"]] = {}
-        self._free_ptrs: Set[int] = set()
+    def __init__(self, *, enable_pinning: bool | None = None) -> None:
+        self._owned: dict[int, tp.Tensor] = {}
+        self._owned_pinned: dict[int, bool] = {}
+        self._free: dict[Bucket, list[tp.Tensor]] = {}
+        self._free_ptrs: set[int] = set()
         self._lock = threading.RLock()
         self._enable_pinning = enable_pinning
-        self._use_cuda_register = (
-            enable_pinning is not False and _cuda_register_supported()
+        self._pinning_available = (
+            enable_pinning is not False and is_pinned_host_supported()
         )
         self.pinned_bytes = 0
         self.pinned_free_bytes = 0
@@ -84,47 +50,38 @@ class HostMemPool:
         self._closed = False
 
     @staticmethod
-    def _storage_ptr(tensor: "Tensor") -> int:
-        return tensor.untyped_storage().data_ptr()
+    def _storage_ptr(tensor: tp.Tensor) -> int:
+        storage_fn = getattr(tensor, "untyped_storage", None)
+        if callable(storage_fn):
+            try:
+                return int(storage_fn().data_ptr())
+            except Exception:
+                pass
+        return int(tensor.data_ptr())
 
-    def _register(self, buf: "Tensor") -> None:
-        nbytes = buf.numel() * buf.element_size()
-        error = _torch().cuda.cudart().cudaHostRegister(buf.data_ptr(), nbytes, 0)
-        if int(error) != 0:
-            raise RuntimeError(
-                f"cudaHostRegister failed (cudaError {int(error)}) "
-                f"for {nbytes / _GIB:.2f}GB"
-            )
+    @staticmethod
+    def _nbytes(tensor: tp.Tensor) -> int:
+        return int(tensor.numel()) * int(tensor.element_size())
 
-    def _pin(self, buf: "Tensor") -> "Tensor":
-        """Pin a freshly allocated flat CPU tensor using the best backend."""
+    def _alloc_new(self, numel: int, dtype: Any) -> tuple[tp.Tensor, bool]:
+        if numel == 0:
+            return tp.empty((0,), dtype=dtype, device="cpu"), False
         if self._enable_pinning is False:
-            return buf
-        if self._use_cuda_register:
-            self._register(buf)
-            return buf
-        try:
-            pinned = buf.pin_memory()  # platform allocator (NPU / other accelerators)
-        except RuntimeError:
-            if self._enable_pinning is True:
-                raise
-            return buf
-        if self._enable_pinning is True and not pinned.is_pinned():
-            raise RuntimeError("pinning required but no pinned allocator is available")
-        return pinned
+            return tp.empty((numel,), dtype=dtype, device="cpu"), False
+        buf = pinned_host_alloc(
+            (numel,),
+            dtype=dtype,
+            require_pinned=(self._enable_pinning is True),
+        )
+        pinned = _is_pinned(buf) or (self._enable_pinning is True and self._pinning_available)
+        return buf, pinned
 
-    def alloc(self, numel: int, dtype: Optional["torch.dtype"] = None) -> "Tensor":
-        """Return a flat CPU tensor of exactly ``numel`` elements.
-
-        A free buffer of the same ``(numel, dtype)`` is handed out first, with
-        its data pointer unchanged, so repeated cycles never call
-        ``cudaHostRegister`` twice for the same size class.
-        """
+    def alloc(self, numel: int, dtype: Any | None = None) -> tp.Tensor:
+        """Return a flat CPU ``tp.Tensor`` of exactly ``numel`` elements."""
         if numel < 0:
             raise ValueError("numel must be non-negative")
-        torch = _torch()
-        dtype = dtype if dtype is not None else torch.uint8
-        bucket = (numel, dtype)
+        resolved_dtype = dtype if dtype is not None else tp.uint8
+        bucket: Bucket = (int(numel), resolved_dtype)
         with self._lock:
             if self._closed:
                 raise RuntimeError("host memory pool is closed")
@@ -133,31 +90,29 @@ class HostMemPool:
                 buf = free.pop()
                 if not free:
                     del self._free[bucket]
-                self._free_ptrs.discard(self._storage_ptr(buf))
-                if buf.is_pinned():
-                    self.pinned_free_bytes -= buf.numel() * buf.element_size()
+                ptr = self._storage_ptr(buf)
+                self._free_ptrs.discard(ptr)
+                if self._owned_pinned.get(ptr, False):
+                    self.pinned_free_bytes -= self._nbytes(buf)
                 self.reuses += 1
                 return buf
 
-            buf = torch.empty(numel, dtype=dtype, device="cpu")
+            buf, pinned = self._alloc_new(int(numel), resolved_dtype)
             if numel:
-                buf = self._pin(buf)
-                self._owned[self._storage_ptr(buf)] = buf
-                if buf.is_pinned():
-                    self.pinned_bytes += buf.numel() * buf.element_size()
+                ptr = self._storage_ptr(buf)
+                self._owned[ptr] = buf
+                self._owned_pinned[ptr] = pinned
+                if pinned:
+                    self.pinned_bytes += self._nbytes(buf)
             self.allocations += 1
             return buf
 
-    def alloc_bytes(self, nbytes: int) -> "Tensor":
+    def alloc_bytes(self, nbytes: int) -> tp.Tensor:
         """Flat ``uint8`` staging buffer for byte payloads and deltas."""
-        return self.alloc(nbytes)
+        return self.alloc(nbytes, tp.uint8)
 
-    def free(self, buf: "Tensor") -> bool:
-        """Recycle a pool-owned buffer; views resolve to their owning base.
-
-        Foreign tensors are a no-op (``False``) and a repeated free is ignored,
-        so a stale reference or an exception path cannot corrupt the free list.
-        """
+    def free(self, buf: tp.Tensor) -> bool:
+        """Recycle a pool-owned buffer; slice views resolve to their owning base."""
         with self._lock:
             ptr = self._storage_ptr(buf)
             base = self._owned.get(ptr)
@@ -165,14 +120,14 @@ class HostMemPool:
                 return False
             if ptr in self._free_ptrs:
                 return True
-            if buf.is_pinned():
-                self.pinned_free_bytes += base.numel() * base.element_size()
-            self._free.setdefault((base.numel(), base.dtype), []).append(base)
+            if self._owned_pinned.get(ptr, False):
+                self.pinned_free_bytes += self._nbytes(base)
+            self._free.setdefault((int(base.numel()), base.dtype), []).append(base)
             self._free_ptrs.add(ptr)
             return True
 
-    def stats(self) -> dict:
-        """Pool telemetry, keyed like ROLL's ``HostMemPool.stats``."""
+    def stats(self) -> dict[str, float | int]:
+        """Pool telemetry snapshot."""
         with self._lock:
             return {
                 "host_pinned_gb": self.pinned_bytes / _GIB,
@@ -184,45 +139,35 @@ class HostMemPool:
             }
 
     def close(self) -> None:
-        """Unregister and drop idle buffers at teardown.
-
-        Outstanding (non-recycled) buffers are refused: unregistering memory
-        still in use by an async copy would be undefined behaviour.
-        """
+        """Release all idle buffers at teardown; refuses when buffers are still in use."""
         with self._lock:
             outstanding = len(self._owned) - len(self._free_ptrs)
             if outstanding:
                 raise RuntimeError(f"cannot close host pool with {outstanding} buffers in use")
             if self._closed:
                 return
-            if self._use_cuda_register:
-                cudart = _torch().cuda.cudart()
-                for base in self._owned.values():
-                    if base.is_pinned():
-                        error = cudart.cudaHostUnregister(base.data_ptr())
-                        if int(error) != 0:
-                            raise RuntimeError(f"cudaHostUnregister failed: {int(error)}")
             self._owned.clear()
+            self._owned_pinned.clear()
             self._free.clear()
             self._free_ptrs.clear()
             self.pinned_bytes = 0
             self.pinned_free_bytes = 0
             self._closed = True
 
-    def __enter__(self) -> "HostMemPool":
+    def __enter__(self) -> HostMemPool:
         return self
 
-    def __exit__(self, *exc) -> bool:
+    def __exit__(self, *exc: Any) -> bool:
         self.close()
         return False
 
 
-_pool: Optional[HostMemPool] = None
+_pool: HostMemPool | None = None
 _pool_lock = threading.Lock()
 
 
 def shared_host_mem_pool() -> HostMemPool:
-    """Process-wide pool: one high-water mark per worker, as in ROLL."""
+    """Process-wide recycled host-memory pool."""
     global _pool
     with _pool_lock:
         if _pool is None:

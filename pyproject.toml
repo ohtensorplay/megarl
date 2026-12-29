@@ -12,7 +12,8 @@ requires-python = ">=3.12"
 dependencies = [
     "tensorplay>=1.3.0.dev0,<2",
     "megatrain>=0.1,<0.2",
-    "tensorplay-observability>=0.1.0",
+    "mega-models>=0.1.0",
+    "tensorplay-observability>=0.2.0",
 ]
 
 [project.optional-dependencies]
@@ -25,9 +26,8 @@ otel = [
 ]
 # Training-trackers fan-out used by ``megarl.observability.Tracking``.
 tracking = ["tensorboard>=2.14", "wandb>=0.16"]
-# Pinned host-memory staging (cudaHostRegister) needs PyTorch; the rest of the
-# data plane and the controller work without it.
-pinned = ["torch>=2.0"]
+# Optional domain recipes (dLLM 10 papers, CUA/Embodied/Locomotion RL envs).
+recipes = ["mega-recipes>=0.1.0"]
 # Embedded megaInfer rollout backend. The service path needs a running
 # megainfer-server instead and does not require this extra in the client.
 rollout = ["megainfer-runtime>=0.2,<0.3"]

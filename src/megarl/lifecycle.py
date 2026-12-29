@@ -7,7 +7,7 @@ memory, and reports the resulting phase. `resume` restores memory and continues
 generation. The callbacks are supplied by the engine owner (megaInfer engine or a
 test double); all coordination, draining and epoch guarding live here.
 
-This mirrors AReaL's pause -> pause_generation -> offload and onload ->
+Coordinates the pause -> pause_generation -> offload and onload ->
 continue_generation sequence without putting GPU work in the Rust gateway.
 """
 
@@ -17,7 +17,7 @@ import threading
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Callable, Iterator
+from typing import Any, Callable, Iterator
 
 
 @dataclass(frozen=True, slots=True)
@@ -192,3 +192,49 @@ class EngineLifecycle:
             "error": error,
             "elapsed_ms": int((time.monotonic() - started) * 1000),
         }
+
+    @classmethod
+    def for_runtimes(
+        cls,
+        *,
+        token_runtime: Any | None = None,
+        graph_runtime: Any | None = None,
+        sleep_level: int = 1,
+        offload_graph_weights: bool = True,
+    ) -> "EngineLifecycle":
+        """Build a unified lifecycle controller spanning ``TokenRuntime`` + ``GraphRuntime``.
+
+        Coordinates ``sleep()``/``wake()`` across both autoregressive token
+        serving (``megaInfer`` / ``EmbeddedRollout``) and compiled tensor-graph
+        serving (``tensorplay.serve.GraphRuntime``) in lockstep.
+        """
+        def _sleep_all() -> None:
+            if token_runtime is not None:
+                sleep_fn = getattr(token_runtime, "sleep", None)
+                if callable(sleep_fn):
+                    try:
+                        sleep_fn(level=sleep_level)
+                    except TypeError:
+                        sleep_fn()
+            if graph_runtime is not None:
+                sleep_fn = getattr(graph_runtime, "sleep", None)
+                if callable(sleep_fn):
+                    try:
+                        sleep_fn(offload_weights=offload_graph_weights)
+                    except TypeError:
+                        sleep_fn()
+
+        def _wake_all() -> None:
+            if graph_runtime is not None:
+                wake_fn = getattr(graph_runtime, "wake", None)
+                if callable(wake_fn):
+                    wake_fn()
+            if token_runtime is not None:
+                wake_fn = getattr(token_runtime, "wake", None)
+                if callable(wake_fn):
+                    wake_fn()
+
+        return cls(offload=_sleep_all, onload=_wake_all)
+
+
+UnifiedRuntimeLifecycle = EngineLifecycle

@@ -22,11 +22,19 @@ from typing import Sequence
 
 import tensorplay as tp
 
+from .weight_stream import (
+    WEIGHT_STREAM_MAGIC,
+    WEIGHT_STREAM_VERSION,
+    WeightDeltaStream,
+    WeightStreamError,
+    WeightStreamFrame,
+    WeightStreamKind,
+)
 from .weights import DigestMismatch, VersionMismatch, _diff_bytes
 
 QUANT_MODES = ("none", "fp8_e4m3", "fp8_e5m2", "nvfp4")
-FRAME_MAGIC = b"MGDQ"
-FRAME_VERSION = 1
+FRAME_MAGIC = WEIGHT_STREAM_MAGIC
+FRAME_VERSION = WEIGHT_STREAM_VERSION
 
 # NVFP4 E2M1 decode table: the high bit is the sign, 3 low bits the magnitude.
 _NVFP4_VALUES = (
@@ -349,53 +357,57 @@ def apply_quantized_delta(
 
 
 def serialize_quantized_delta(delta: QuantizedDelta) -> bytes:
-    digest = delta.digest.encode("ascii")
-    out = bytearray(FRAME_MAGIC)
-    out += struct.pack("!HQQH", FRAME_VERSION, delta.from_version, delta.to_version, len(digest))
-    out += digest
-    out += struct.pack("!I", len(delta.changes))
+    """Encode a quantized delta through the canonical ``WeightDeltaStream`` protocol."""
+    entries: list[dict] = []
+    chunks: list[bytes] = []
+    cursor = 0
     for name, ranges in delta.changes:
-        encoded = name.encode("utf-8")
-        out += struct.pack("!H", len(encoded)) + encoded
-        out += struct.pack("!I", len(ranges))
+        range_meta: list[list[int]] = []
         for offset, chunk in ranges:
-            out += struct.pack("!QI", offset, len(chunk)) + chunk
-    out += hashlib.sha256(out).digest()
-    return bytes(out)
+            length = len(chunk)
+            range_meta.append([int(offset), cursor, length])
+            chunks.append(chunk)
+            cursor += length
+        entries.append({"name": str(name), "ranges": range_meta})
+    frame = WeightStreamFrame(
+        kind=WeightStreamKind.QUANT_DELTA,
+        version=delta.to_version,
+        metadata={
+            "from_version": int(delta.from_version),
+            "to_version": int(delta.to_version),
+            "digest": delta.digest,
+            "changes": entries,
+        },
+        payload=b"".join(chunks),
+    )
+    return WeightDeltaStream.encode_frame(frame)
 
 
 def deserialize_quantized_delta(frame: bytes) -> QuantizedDelta:
-    if len(frame) < 30 or frame[:4] != FRAME_MAGIC:
-        raise ValueError("not a megaRL quantized-delta frame")
-    body, checksum = frame[:-32], frame[-32:]
-    if hashlib.sha256(body).digest() != checksum:
-        raise DigestMismatch("quantized-delta frame checksum mismatch")
-    version, from_version, to_version, digest_len = struct.unpack_from("!HQQH", frame, 4)
-    if version != FRAME_VERSION:
-        raise ValueError(f"unsupported quantized frame version: {version}")
-    pos = 4 + 20  # magic + header fields
-    digest = frame[pos : pos + digest_len].decode("ascii")
-    pos += digest_len
-    (count,) = struct.unpack_from("!I", frame, pos)
-    pos += 4
+    """Decode a quantized delta from ``WeightDeltaStream``."""
+    try:
+        decoded = WeightDeltaStream.decode_frame(
+            frame, expected_kind=WeightStreamKind.QUANT_DELTA, verify_checksum=True
+        )
+    except WeightStreamError as exc:
+        if "checksum mismatch" in str(exc):
+            raise DigestMismatch(str(exc)) from exc
+        raise ValueError(str(exc)) from exc
+    meta = decoded.metadata
+    payload = decoded.payload
     changes: list[tuple[str, tuple[tuple[int, bytes], ...]]] = []
-    for _ in range(count):
-        (name_len,) = struct.unpack_from("!H", frame, pos)
-        pos += 2
-        name = frame[pos : pos + name_len].decode("utf-8")
-        pos += name_len
-        (ranges_count,) = struct.unpack_from("!I", frame, pos)
-        pos += 4
-        ranges: list[tuple[int, bytes]] = []
-        for _ in range(ranges_count):
-            offset, length = struct.unpack_from("!QI", frame, pos)
-            pos += 12
-            ranges.append((offset, frame[pos : pos + length]))
-            pos += length
-        changes.append((name, tuple(ranges)))
-    if pos != len(body):
-        raise ValueError("quantized-delta frame has trailing bytes")
-    return QuantizedDelta(from_version, to_version, tuple(changes), digest)
+    for entry in meta["changes"]:
+        ranges = tuple(
+            (int(offset), payload[int(p_off) : int(p_off) + int(p_len)])
+            for offset, p_off, p_len in entry["ranges"]
+        )
+        changes.append((str(entry["name"]), ranges))
+    return QuantizedDelta(
+        int(meta["from_version"]),
+        int(meta["to_version"]),
+        tuple(changes),
+        str(meta["digest"]),
+    )
 
 
 def stack_quantized_experts(

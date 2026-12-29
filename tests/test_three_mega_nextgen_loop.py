@@ -129,12 +129,9 @@ def _run_three_mega_closed_loop(tmp_path: Path, *, device: str, dtype_name: str)
     pkg = _build_custom_manifest_package(tmp_path / f"pkg_{device}", dtype=dtype_name)
     tp_dtype = getattr(tp, dtype_name)
 
-    # 1. Prove megaTrain shares megainfer.contracts SSOT with zero serving-runtime imports.
+    # 1. Prove megaTrain shares mega_spec SSOT with zero megainfer/serving imports.
     ws_root = Path(__file__).resolve().parents[2]
-    megainfer_root = next(
-        (p for p in (ws_root / "megaInfer", ws_root / "megainfer") if p.is_dir()),
-        ws_root / "megaInfer",
-    )
+    megamodels_root = ws_root / "megaModels"
     megatrain_root = next(
         (p for p in (ws_root / "megaTrain", ws_root / "megatrain") if p.is_dir()),
         ws_root / "megaTrain",
@@ -143,7 +140,7 @@ def _run_three_mega_closed_loop(tmp_path: Path, *, device: str, dtype_name: str)
     env["PYTHONPATH"] = os.pathsep.join(
         (
             str(ws_root / "tensorplay-main"),
-            str(megainfer_root / "src"),
+            str(megamodels_root / "src"),
             str(megatrain_root / "src"),
         )
     )
@@ -153,13 +150,13 @@ def _run_three_mega_closed_loop(tmp_path: Path, *, device: str, dtype_name: str)
             "-c",
             (
                 "import sys, tensorplay as tp\n"
-                "from megainfer.contracts import CausalLMGeometry as CGeom\n"
+                "from mega_spec.geometry import CausalLMGeometry as CGeom\n"
                 "from megatrain.models import CausalLMGeometry, ManifestCausalLMForTraining\n"
                 "assert CausalLMGeometry is CGeom\n"
                 f"m, r = ManifestCausalLMForTraining.from_pretrained({str(pkg)!r}, "
                 "device='cpu', dtype=tp.float32)\n"
                 "assert r['unexpected'] == 0 and m.config.model_type == 'acme_nextgen_rl'\n"
-                "forbidden = ('megainfer.runtime', 'megainfer.kernels', 'megainfer.gateway', 'megainfer.models', 'triton')\n"
+                "forbidden = ('megainfer', 'triton', 'torch')\n"
                 "bad = [k for k in sys.modules if any(k == p or k.startswith(p + '.') for p in forbidden)]\n"
                 "assert not bad, f'unexpected serving imports: {bad}'\n"
                 "print('SSOT_TRAIN_ISOLATION_OK')\n"

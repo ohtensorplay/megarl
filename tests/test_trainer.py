@@ -95,7 +95,9 @@ def test_checkpoint_resume_restores_weights_version_and_rng(tmp_path):
 def test_checkpoint_detects_corruption(tmp_path):
     trainer = make_trainer()
     path = trainer.save_checkpoint(tmp_path / "v1", version=1)
-    (path / "model.mega").write_bytes(b"corrupted")
+    dcp_files = sorted((path / "dcp").glob("*.mega"))
+    assert dcp_files
+    dcp_files[0].write_bytes(b"corrupted")
     try:
         make_trainer().load_checkpoint(path)
     except ValueError as exc:

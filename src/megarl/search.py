@@ -1,12 +1,10 @@
 # Copyright 2026 TensorPlay Authors
 # SPDX-License-Identifier: Apache-2.0
-"""Offline searchable RL weight-sync optimization & deterministic evidence-lock loader.
+"""Offline searchable RL weight-sync optimization delegating to ``tp_observability.search``.
 
 Connects ``megaRL``'s decoupled :class:`megarl.weights.TensorWeightSync` plane
-to the ecosystem-wide ``megainfer.contracts.search`` +
-``tp_observability.evidence`` feedback plane so Agents can optimize trainer-to-
-rollout sync recipes offline and production controllers load verified locks
-deterministically.
+to the unified :mod:`tp_observability.search` feedback and cryptographic
+evidence-locking layer with zero serving-runtime imports.
 """
 
 from __future__ import annotations
@@ -16,10 +14,9 @@ from pathlib import Path
 import time
 from typing import Any
 
-from megainfer.contracts.search import (
+from tp_observability.search import (
     EvidenceError,
     EvidenceLedger,
-    EvidenceLockEntry,
     GateCheck,
     HardwareTarget,
     OptimizationEvidenceLock,
@@ -27,6 +24,8 @@ from megainfer.contracts.search import (
     SearchSpaceSpec,
     TrialEvidence,
     VerificationGate,
+    load_locked_entry,
+    seal_evidence_lock,
 )
 
 from .observability import Telemetry
@@ -37,7 +36,6 @@ def default_rl_sync_search_space(
     name: str = "megarl_weight_sync_v1",
 ) -> SearchSpaceSpec:
     """Typed search space over ``TensorWeightSync`` knobs."""
-
     return SearchSpaceSpec(
         name=name,
         target_kind="rl_sync_pipeline",
@@ -87,7 +85,6 @@ def benchmark_sync_candidate(
     telemetry: Telemetry | None = None,
 ) -> TrialEvidence:
     """Black-box verify and time one ``TensorWeightSync`` candidate recipe."""
-
     active_space = space or default_rl_sync_search_space()
     resolved = active_space.validate_params(params)
     active_gate = gate or VerificationGate(require_finite=True)
@@ -175,29 +172,21 @@ def build_locked_tensor_weight_sync(
     telemetry: Telemetry | None = None,
 ) -> TensorWeightSync:
     """Load a verified ``OptimizationEvidenceLock`` and construct ``TensorWeightSync``."""
-
-    hw_fp = hardware.fingerprint if isinstance(hardware, HardwareTarget) else str(hardware)
     try:
-        lock = OptimizationEvidenceLock.load(lock_path, verify=True)
+        lock, entry = load_locked_entry(
+            lock_path,
+            target_kind=target_kind,
+            hardware=hardware,
+            model_digest=model_digest,
+            workload_signature=workload_signature,
+            strict=strict,
+        )
     except EvidenceError:
         if telemetry is not None:
             telemetry.emit("evidence_lock_drift", lock_path=str(lock_path))
         raise
 
-    entry = lock.lookup(
-        target_kind=target_kind,
-        hardware_fingerprint=hw_fp,
-        model_digest=model_digest,
-        workload_signature=workload_signature,
-    )
     if entry is None:
-        if strict:
-            if telemetry is not None:
-                telemetry.emit("evidence_lock_drift", lock_path=str(lock_path))
-            raise EvidenceError(
-                f"no evidence lock entry for ({target_kind!r}, {hw_fp!r}, "
-                f"{model_digest[:12]!r}, {workload_signature!r})"
-            )
         return TensorWeightSync()
 
     if telemetry is not None:
@@ -218,17 +207,7 @@ def seal_rl_sync_lock(
     lock_path: str | Path,
 ) -> tuple[OptimizationEvidenceLock, Path]:
     """Seal the best verified RL sync trial into ``evidence.lock.json``."""
-
-    winner = ledger.best()
-    if winner is None:
-        raise EvidenceError("cannot seal RL sync lock: no admitted trial in ledger")
-    entry = EvidenceLockEntry.from_trials(winner, ledger.baseline())
-    target = Path(lock_path)
-    if target.is_file():
-        lock = OptimizationEvidenceLock.load(target, verify=True).upsert(entry)
-    else:
-        lock = OptimizationEvidenceLock.create([entry])
-    return lock, lock.save(target)
+    return seal_evidence_lock(ledger, lock_path)
 
 
 __all__ = [

@@ -8,11 +8,11 @@ import json
 
 import pytest
 import tensorplay as tp
-from megainfer.contracts import NeuralOperatorGeometry, PhysicsWorldModelGeometry
-from megainfer.contracts.physics_modules import (
+from mega_models.physics import (
     PhysicsGroundedWorldModel,
     UniversalNeuralOperator,
 )
+from mega_spec.physics import NeuralOperatorGeometry, PhysicsWorldModelGeometry
 
 from megarl import (
     PhysicsFieldWorldModelBackend,

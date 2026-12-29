@@ -1,17 +1,10 @@
-"""Direct preference optimization (DPO) on TensorPlay.
+# Copyright 2026 TensorPlay Authors
+# SPDX-License-Identifier: Apache-2.0
+"""Direct preference optimization (DPO) on TensorPlay, delegating loss math to ``megatrain``.
 
-Ported from the pinned references (OpenRLHF ``models/loss.py``, ROLL
-``pipeline/dpo/actor_worker.py``, AReaL ``functional.py``):
-
-    logits = (log π(chosen) - log π(rejected))
-             - (log π_ref(chosen) - log π_ref(rejected))
-    L_sigmoid = -(1-ε)·log σ(β·logits) - ε·log σ(-β·logits)
-    L_ipo     = (logits - 1/(2β))**2
-
-``ref_*`` log-probabilities may come from a frozen reference model; when
-omitted they are treated as zero (the policy itself is the implicit prior).
-Log-probabilities are summed over the response tokens only, as in every
-reference implementation. The loss is averaged over preference pairs.
+Reuses :func:`megatrain.alignment.dpo_loss` as the single implementation of
+sigmoid/cDPO and IPO objectives while keeping RL preference-pair selection and
+chunked response-token log-prob reduction.
 """
 
 from __future__ import annotations
@@ -19,7 +12,7 @@ from __future__ import annotations
 from typing import Sequence
 
 import tensorplay as tp
-import tensorplay.nn.functional as F
+from megatrain.alignment import dpo_loss as _core_dpo_loss
 
 from .batching import RLSample
 
@@ -34,7 +27,7 @@ def build_preference_pairs(
     """Pick the best/worst trajectory of each group as a chosen/rejected pair.
 
     Groups without a strict reward spread carry no preference signal and are
-    dropped, matching the zero-variance gate used by the RL controller.
+    dropped to match the zero-variance gate used by the RL controller.
     """
     pairs: list[tuple[RLSample, RLSample]] = []
     for group in groups:
@@ -48,12 +41,13 @@ def build_preference_pairs(
     return pairs
 
 
-def sequence_logps(logits, token_ids, loss_mask):
-    """Summed response-token log-probabilities, shape ``[B]``."""
-    logp = tp.gather(
-        F.log_softmax(logits, dim=-1), -1, token_ids.unsqueeze(-1)
-    ).squeeze(-1)
-    return (logp * loss_mask).sum(-1)
+def sequence_logps(logits, token_ids, loss_mask, *, chunk_tokens: int = 512):
+    """Summed response-token log-probabilities, shape ``[B]`` (chunked & mask-filtered)."""
+    from .losses._common import token_logprobs
+
+    logp = token_logprobs(logits, token_ids, mask=loss_mask, chunk_tokens=chunk_tokens)
+    m = loss_mask.to(logp.device) if loss_mask.device != logp.device else loss_mask
+    return (logp * m).sum(-1)
 
 
 def dpo_loss(
@@ -66,51 +60,17 @@ def dpo_loss(
     loss_type: str = "sigmoid",
     label_smoothing: float = 0.0,
 ) -> tuple:
-    """Return ``(scalar loss, diagnostics dict of tensors)`` for a pair batch."""
-    if loss_type not in DPO_LOSS_TYPES:
-        raise ValueError(
-            f"unknown dpo loss_type: {loss_type}; choose one of {', '.join(DPO_LOSS_TYPES)}"
-        )
-    if beta <= 0:
-        raise ValueError("dpo beta must be positive")
-    if not 0.0 <= label_smoothing <= 0.5:
-        raise ValueError("label_smoothing must be in [0, 0.5]")
-    if (ref_chosen_logps is None) != (ref_rejected_logps is None):
-        raise ValueError("ref_chosen_logps and ref_rejected_logps must be given together")
-
-    if ref_chosen_logps is None:
-        policy_logits = policy_chosen_logps - policy_rejected_logps
-    else:
-        policy_logits = (policy_chosen_logps - policy_rejected_logps) - (
-            ref_chosen_logps - ref_rejected_logps
-        )
-
-    if loss_type == "sigmoid":
-        eps = label_smoothing
-        per_pair_loss = -(1.0 - eps) * F.logsigmoid(beta * policy_logits) - eps * F.logsigmoid(
-            -beta * policy_logits
-        )
-    else:  # IPO (length-normalized by the caller when configured)
-        per_pair_loss = (policy_logits - 1.0 / (2.0 * beta)) ** 2
-
-    loss = per_pair_loss.mean()
-    zero = tp.zeros_like(policy_logits)
-    one = tp.ones_like(policy_logits)
-    accuracy = tp.where(policy_logits > 0, one, zero).mean()
-    diagnostics = {
-        "loss": loss,
-        "dpo_logits": policy_logits.mean(),
-        "reward_accuracy": accuracy,
-        "reward_margin": policy_logits.mean(),
-    }
-    if ref_chosen_logps is None:
-        diagnostics["chosen_reward"] = beta * policy_chosen_logps.detach().mean()
-        diagnostics["rejected_reward"] = beta * policy_rejected_logps.detach().mean()
-    else:
-        diagnostics["chosen_reward"] = (
-            beta * (policy_chosen_logps - ref_chosen_logps).detach().mean()
-        )
-        diagnostics["rejected_reward"] = (
-            beta * (policy_rejected_logps - ref_rejected_logps).detach().mean()
-        )
-    return loss, diagnostics
+    """Return ``(scalar loss, diagnostics dict of tensors)`` via ``megatrain.alignment``."""
+    loss, diag = _core_dpo_loss(
+        policy_chosen_logps,
+        policy_rejected_logps,
+        ref_chosen_logps=ref_chosen_logps,
+        ref_rejected_logps=ref_rejected_logps,
+        beta=beta,
+        loss_type=loss_type,
+        label_smoothing=label_smoothing,
+    )
+    out = dict(diag)
+    out.setdefault("loss", loss)
+    out.setdefault("dpo_logits", out["reward_margin"])
+    return loss, out

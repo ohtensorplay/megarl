@@ -7,8 +7,8 @@ from __future__ import annotations
 import pytest
 import tensorplay as tp
 
-from megainfer.contracts.diffusion import DiffusionSchedulerSpec, UNet2DGeometry
-from megainfer.contracts.diffusion_modules import UnifiedDiffusionScheduler, UniversalUNet2D
+from mega_models.diffusion import UnifiedDiffusionScheduler, UniversalUNet2D
+from mega_spec.diffusion import DiffusionSchedulerSpec, UNet2DGeometry
 from megarl.flow import (
     VALID_STATE_POLICIES,
     VALID_TARGET_MODES,

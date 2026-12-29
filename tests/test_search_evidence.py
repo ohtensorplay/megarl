@@ -9,8 +9,8 @@ from pathlib import Path
 import pytest
 import tensorplay as tp
 import tensorplay.nn as nn
-from megainfer.contracts.search import EvidenceError, EvidenceLedger, HardwareTarget
 from tp_observability import MetricRegistry
+from tp_observability.search import EvidenceError, EvidenceLedger, HardwareTarget
 
 from megarl.observability import Telemetry
 from megarl.search import (

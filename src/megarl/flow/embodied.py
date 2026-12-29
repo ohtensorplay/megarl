@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Embodied Action-Flow adapters for ``megarl.flow`` (Flow-GRPO & DiffNFT).
 
-Connects ``megainfer.contracts.embodied_modules.ActionFlowExpert`` (and
+Connects ``mega_models.embodied.ActionFlowExpert`` (and
 ``UniversalVLAModel.action_expert``) directly to ``FlowTrajectoryRollout`` and
 ``FlowTrainer`` so VLA action experts reuse the exact same out-of-band
 ``FlowTrajectoryStore``, Rust wire contract, and Flow-GRPO / DiffNFT objectives
@@ -16,8 +16,8 @@ from typing import Any
 
 import tensorplay as tp
 
-from ..dllm.algorithms.continuous.config import FlowConfig
-from ..dllm.algorithms.continuous.types import (
+from mega_recipes.dllm.algorithms.continuous.config import FlowConfig
+from mega_recipes.dllm.algorithms.continuous.types import (
     FlowStep,
     FlowTrajectoryRecord,
     FlowTrajectoryResult,

@@ -36,7 +36,7 @@ def test_binary_frame_roundtrip_and_checksum():
     base, current, delta = snapshots()
     delta = compute_delta(base, current, shard_rank=2)
     frame = serialize_delta(delta)
-    assert frame[:4] == b"MGDP"
+    assert frame[:4] == b"MGWS"
     assert deserialize_delta(frame) == delta
     corrupted = bytearray(frame)
     corrupted[-1] ^= 0xFF

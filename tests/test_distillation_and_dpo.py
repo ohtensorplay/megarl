@@ -160,7 +160,7 @@ def test_dpo_cdpo_label_smoothing_and_validation():
     assert float(smoothed.detach()) > float(plain.detach())
     with pytest.raises(ValueError, match="beta must be positive"):
         dpo_loss(chosen, rejected, beta=0.0)
-    with pytest.raises(ValueError, match="must be given together"):
+    with pytest.raises(ValueError, match="together"):
         dpo_loss(chosen, rejected, ref_chosen_logps=chosen)
 
 

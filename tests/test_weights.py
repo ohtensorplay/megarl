@@ -139,7 +139,7 @@ def test_tensor_snapshot_frame_roundtrip_and_checksum():
         "b": TensorState("b", (3,), "u8", bytes([1, 2, 3])),
     }
     frame = serialize_tensor_states(state)
-    assert frame[:4] == b"MGTS"
+    assert frame[:4] == b"MGWS"
     assert deserialize_tensor_states(frame) == state
     converted = tensor_states_to_tensors(state)
     assert converted["w"].tolist() == [1.5, -2.0]
@@ -148,9 +148,8 @@ def test_tensor_snapshot_frame_roundtrip_and_checksum():
     corrupted[-1] ^= 0xFF
     with pytest.raises(DigestMismatch):
         deserialize_tensor_states(bytes(corrupted))
-    body = frame[:-32] + b"\x00"
-    trailing = body + hashlib.sha256(body).digest()
-    with pytest.raises(ValueError, match="trailing"):
+    trailing = frame + b"\x00"
+    with pytest.raises(ValueError, match="length mismatch"):
         deserialize_tensor_states(trailing)
 
 

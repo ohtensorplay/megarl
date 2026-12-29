@@ -21,11 +21,19 @@ from typing import Protocol, Sequence
 
 from ._native import native as _native
 from .contracts import TensorDescriptor, WeightUpdate
+from .weight_stream import (
+    WEIGHT_STREAM_MAGIC,
+    WEIGHT_STREAM_VERSION,
+    WeightDeltaStream,
+    WeightStreamError,
+    WeightStreamFrame,
+    WeightStreamKind,
+)
 
-FRAME_MAGIC = b"MGDP"
-FRAME_VERSION = 1
-TENSOR_FRAME_MAGIC = b"MGTS"
-TENSOR_FRAME_VERSION = 1
+FRAME_MAGIC = WEIGHT_STREAM_MAGIC
+FRAME_VERSION = WEIGHT_STREAM_VERSION
+TENSOR_FRAME_MAGIC = WEIGHT_STREAM_MAGIC
+TENSOR_FRAME_VERSION = WEIGHT_STREAM_VERSION
 _DIFF_BLOCK = 4096
 
 
@@ -37,14 +45,14 @@ class TensorState:
     data: bytes
 
 
-from megainfer.contracts.digest import (
+from mega_spec.digest import (
     PARAMETER_DIGEST_DOMAIN as _PARAMETER_DIGEST_DOMAIN,
     hash_named_tensor_bytes as _hash_named_tensor_bytes,
 )
 
 
 def parameter_digest_for_tensors(tensors: dict[str, TensorState]) -> str:
-    """Hash named tensor states using the shared ``megainfer.contracts.digest`` SSOT."""
+    """Hash named tensor states using the shared ``mega_spec.digest`` schema."""
 
     return _hash_named_tensor_bytes(
         (str(name), state.shape, str(state.dtype), state.data)
@@ -379,140 +387,133 @@ def apply_delta(base: WeightSnapshot, delta: WeightDelta) -> WeightSnapshot:
     return result
 
 
-# --- binary wire format ---------------------------------------------------
-# MAGIC(4) VER(u16) FROM(u64) TO(u64) DIGEST_LEN(u16) DIGEST(ASCII)
-# TENSORS(u32) [NAME_LEN(u16) NAME SHARD(u32) RANGES(u32) [OFFSET(u64) LEN(u32) DATA]]
-# CHECKSUM(32) = sha256(all bytes before it)
+# --- canonical WeightDeltaStream (MGWS v1) encoding -----------------------
 
 
 def serialize_delta(delta: WeightDelta) -> bytes:
-    digest = delta.digest.encode("ascii")
-    out = bytearray(FRAME_MAGIC)
-    out += struct.pack("!HQQH", FRAME_VERSION, delta.from_version, delta.to_version, len(digest))
-    out += digest
-    out += struct.pack("!I", len(delta.changes))
+    """Encode a sparse :class:`WeightDelta` as a ``WeightDeltaStream`` delta frame."""
+    entries: list[dict] = []
+    chunks: list[bytes] = []
+    cursor = 0
     for change in delta.changes:
-        name = change.name.encode("utf-8")
-        out += struct.pack("!HI", len(name), change.shard_rank) + name
-        out += struct.pack("!I", len(change.ranges))
+        range_meta: list[list[int]] = []
         for offset, chunk in change.ranges:
-            out += struct.pack("!QI", offset, len(chunk)) + chunk
-    out += hashlib.sha256(out).digest()
-    return bytes(out)
+            length = len(chunk)
+            range_meta.append([int(offset), cursor, length])
+            chunks.append(chunk)
+            cursor += length
+        entries.append(
+            {
+                "name": change.name,
+                "shard_rank": int(change.shard_rank),
+                "ranges": range_meta,
+            }
+        )
+    frame = WeightStreamFrame(
+        kind=WeightStreamKind.DELTA,
+        version=delta.to_version,
+        metadata={
+            "from_version": int(delta.from_version),
+            "to_version": int(delta.to_version),
+            "digest": delta.digest,
+            "changes": entries,
+        },
+        payload=b"".join(chunks),
+    )
+    return WeightDeltaStream.encode_frame(frame)
 
 
 def deserialize_delta(frame: bytes) -> WeightDelta:
-    if len(frame) < 4 + 2 + 8 + 8 + 2 + 32 or frame[:4] != FRAME_MAGIC:
-        raise ValueError("not a megaRL weight-delta frame")
-    body, checksum = frame[:-32], frame[-32:]
-    if hashlib.sha256(body).digest() != checksum:
-        raise DigestMismatch("weight-delta frame checksum mismatch")
-    pos = 4
-    version, from_version, to_version, digest_len = struct.unpack_from("!HQQH", frame, pos)
-    pos += 20
-    if version != FRAME_VERSION:
-        raise ValueError(f"unsupported weight frame version: {version}")
-    digest = frame[pos : pos + digest_len].decode("ascii")
-    pos += digest_len
-    (count,) = struct.unpack_from("!I", frame, pos)
-    pos += 4
+    """Decode a ``WeightDeltaStream`` delta frame, rejecting checksum corruption."""
+    try:
+        decoded = WeightDeltaStream.decode_frame(
+            frame, expected_kind=WeightStreamKind.DELTA, verify_checksum=True
+        )
+    except WeightStreamError as exc:
+        if "checksum mismatch" in str(exc):
+            raise DigestMismatch(str(exc)) from exc
+        raise ValueError(str(exc)) from exc
+    meta = decoded.metadata
+    payload = decoded.payload
     changes: list[TensorDelta] = []
-    for _ in range(count):
-        name_len, shard_rank = struct.unpack_from("!HI", frame, pos)
-        pos += 6
-        name = frame[pos : pos + name_len].decode("utf-8")
-        pos += name_len
-        (ranges_count,) = struct.unpack_from("!I", frame, pos)
-        pos += 4
-        ranges: list[tuple[int, bytes]] = []
-        for _ in range(ranges_count):
-            offset, length = struct.unpack_from("!QI", frame, pos)
-            pos += 12
-            ranges.append((offset, frame[pos : pos + length]))
-            pos += length
-        changes.append(TensorDelta(name, tuple(ranges), shard_rank=shard_rank))
-    if pos != len(body):
-        raise ValueError("weight-delta frame has trailing bytes")
-    return WeightDelta(from_version, to_version, tuple(changes), digest)
-
-
-# --- in-memory tensor snapshot frame -------------------------------------
-# MAGIC(4) VER(u16) COUNT(u32)
-# [NAME_LEN(u16) NAME NDIM(u16) DIMS(u64*) DTYPE_LEN(u16) DTYPE
-#  DATA_LEN(u64) DATA]
-# CHECKSUM(32) = sha256(all bytes before it)
+    for entry in meta["changes"]:
+        ranges = tuple(
+            (int(offset), payload[int(p_off) : int(p_off) + int(p_len)])
+            for offset, p_off, p_len in entry["ranges"]
+        )
+        changes.append(
+            TensorDelta(
+                str(entry["name"]),
+                ranges,
+                shard_rank=int(entry.get("shard_rank", 0)),
+            )
+        )
+    return WeightDelta(
+        int(meta["from_version"]),
+        int(meta["to_version"]),
+        tuple(changes),
+        str(meta["digest"]),
+    )
 
 
 def serialize_tensor_states(tensors) -> bytes:
-    """Serialize named :class:`TensorState` payloads for shared-memory transfer."""
-
+    """Serialize named :class:`TensorState` payloads via ``WeightDeltaStream``."""
     if isinstance(tensors, WeightSnapshot):
         tensors = tensors.tensors
     if not isinstance(tensors, dict):
         tensors = dict(tensors)
-    out = bytearray(TENSOR_FRAME_MAGIC)
-    out += struct.pack("!HI", TENSOR_FRAME_VERSION, len(tensors))
+    entries: list[dict] = []
+    chunks: list[bytes] = []
+    cursor = 0
     for name in sorted(tensors):
         state = tensors[name]
-        name_bytes = str(name).encode("utf-8")
-        dtype_bytes = str(state.dtype).encode("utf-8")
-        shape = tuple(int(dim) for dim in state.shape)
-        if len(name_bytes) > 0xFFFF or len(dtype_bytes) > 0xFFFF:
-            raise ValueError("tensor name or dtype is too long for the frame")
-        out += struct.pack("!H", len(name_bytes)) + name_bytes
-        out += struct.pack("!H", len(shape))
-        for dim in shape:
-            out += struct.pack("!Q", dim)
-        out += struct.pack("!H", len(dtype_bytes)) + dtype_bytes
-        out += struct.pack("!Q", len(state.data))
-        out += state.data
-    out += hashlib.sha256(out).digest()
-    return bytes(out)
+        data = state.data
+        entries.append(
+            {
+                "name": str(name),
+                "shape": [int(dim) for dim in state.shape],
+                "dtype": str(state.dtype),
+                "offset": cursor,
+                "length": len(data),
+            }
+        )
+        chunks.append(data)
+        cursor += len(data)
+    frame = WeightStreamFrame(
+        kind=WeightStreamKind.TENSOR,
+        version=0,
+        metadata={"tensors": entries},
+        payload=b"".join(chunks),
+    )
+    return WeightDeltaStream.encode_frame(frame)
 
 
 def deserialize_tensor_states(frame: bytes) -> dict[str, TensorState]:
-    """Decode a tensor snapshot frame, rejecting checksum/trailing corruption."""
-
-    if len(frame) < 4 + 2 + 4 + 32 or frame[:4] != TENSOR_FRAME_MAGIC:
-        raise ValueError("not a megaRL tensor snapshot frame")
-    body, checksum = frame[:-32], frame[-32:]
-    if hashlib.sha256(body).digest() != checksum:
-        raise DigestMismatch("tensor snapshot frame checksum mismatch")
-    pos = 4
-    version, count = struct.unpack_from("!HI", frame, pos)
-    pos += 6
-    if version != TENSOR_FRAME_VERSION:
-        raise ValueError(f"unsupported tensor frame version: {version}")
+    """Decode a ``WeightDeltaStream`` tensor snapshot frame."""
+    try:
+        decoded = WeightDeltaStream.decode_frame(
+            frame, expected_kind=WeightStreamKind.TENSOR, verify_checksum=True
+        )
+    except WeightStreamError as exc:
+        if "checksum mismatch" in str(exc):
+            raise DigestMismatch(str(exc)) from exc
+        raise ValueError(str(exc)) from exc
+    payload = decoded.payload
     tensors: dict[str, TensorState] = {}
-    for _ in range(count):
-        if pos + 2 > len(body):
-            raise ValueError("truncated tensor frame name length")
-        (name_len,) = struct.unpack_from("!H", frame, pos)
-        pos += 2
-        name = frame[pos : pos + name_len].decode("utf-8")
-        pos += name_len
+    for entry in decoded.metadata["tensors"]:
+        name = str(entry["name"])
         if name in tensors:
             raise ValueError(f"duplicate tensor name {name!r}")
-        (ndim,) = struct.unpack_from("!H", frame, pos)
-        pos += 2
-        dims = []
-        for _ in range(ndim):
-            (dim,) = struct.unpack_from("!Q", frame, pos)
-            pos += 8
-            dims.append(int(dim))
-        (dtype_len,) = struct.unpack_from("!H", frame, pos)
-        pos += 2
-        dtype = frame[pos : pos + dtype_len].decode("utf-8")
-        pos += dtype_len
-        (data_len,) = struct.unpack_from("!Q", frame, pos)
-        pos += 8
-        if pos + data_len > len(body):
+        offset = int(entry["offset"])
+        length = int(entry["length"])
+        if offset + length > len(payload):
             raise ValueError("truncated tensor frame payload")
-        data = bytes(frame[pos : pos + data_len])
-        pos += data_len
-        tensors[name] = TensorState(name, tuple(dims), dtype, data)
-    if pos != len(body):
-        raise ValueError("tensor snapshot frame has trailing bytes")
+        tensors[name] = TensorState(
+            name,
+            tuple(int(d) for d in entry["shape"]),
+            str(entry["dtype"]),
+            payload[offset : offset + length],
+        )
     return tensors
 
 
@@ -893,7 +894,7 @@ class SharedMemoryTransport:
 class WeightSyncCoordinator:
     """Version handshake between trainer publication and rollout commit.
 
-    Mirrors the production pattern used by verl and AReaL: at most one
+    Enforces bounded async overlap: at most one
     uncommitted version, monotonic version numbers, and digest verification at
     both ends. A bad frame cannot silently advance the rollout version.
     """

@@ -238,7 +238,7 @@ class PhysicsVerifierReward:
 class PhysicsFieldWorldModelBackend:
     """Explicit continuous-field world-model simulator implementing ``ForkableEnvBackend``.
 
-    Wraps :class:`megainfer.contracts.physics_modules.PhysicsGroundedWorldModel`
+    Wraps :class:`mega_models.physics.PhysicsGroundedWorldModel`
     so imagined rollouts operate on explicit 3D mesh/point-cloud physical
     fields with instant ``snapshot()`` / ``fork()`` branching and optional
     Physics-RLVR invariant checking at every step.

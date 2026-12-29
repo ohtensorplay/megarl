@@ -28,7 +28,7 @@ from typing import Any, Callable
 
 import tensorplay as tp
 
-from megatrain import BaseTrainer
+from megatrain import BaseTrainer, MicroBatchItem
 from megatrain import TrainerConfig as CoreTrainerConfig
 from megatrain.trainer import MANIFEST
 
@@ -42,6 +42,7 @@ from .losses import (
     is_row_normalized,
     policy_loss,
     token_logprobs as rl_token_logprobs,
+    token_logprobs_with_head as rl_token_logprobs_with_head,
 )
 from .stateless_adam import StatelessAdam
 
@@ -74,8 +75,8 @@ class TrainerConfig(CoreTrainerConfig):
     # the trainer only supplies data and normalizers.
     loss_type: str = "grpo"
     """Any registered loss in ``megarl.losses.LOSS_REGISTRY`` (grpo | bnpo |
-    dr_grpo | dapo | ppo | cispo | sapo | luspo | vespo | diffu_grpo | wd1 |
-    reverse_kl | opd, or custom ``@register_loss`` plugins)."""
+    dr_grpo | dapo | gspo | ppo | cispo | sapo | luspo | vespo | diffu_grpo |
+    wd1 | reverse_kl | opd, or custom ``@register_loss`` plugins)."""
     epsilon_low: float = 0.2
     epsilon_high: float | None = None
     """DAPO clip-higher upper bound; defaults to ``epsilon_low`` (5.0 for cispo)."""
@@ -135,6 +136,8 @@ class TrainerConfig(CoreTrainerConfig):
     ``gradient_accumulation_steps``."""
     log_ratio_clip: float = 5.0
     """Symmetric clamp applied to ``log(pi_new / pi_old)`` before ``exp()``."""
+    chunk_tokens: int = 512
+    """Token chunk size for memory-bounded LM-head / log-prob computation."""
     # megaRL's historical default was 1e-6; keep it while inheriting the
     # core field so BaseTrainer still sees one config object.
     learning_rate: float = 1e-6
@@ -204,6 +207,8 @@ class TensorPlayTrainer(BaseTrainer):
             raise ValueError("micro_batch_size must be >= 1")
         if cfg.log_ratio_clip <= 0.0:
             raise ValueError("log_ratio_clip must be > 0")
+        if cfg.chunk_tokens < 1:
+            raise ValueError("chunk_tokens must be >= 1")
         if cfg.loss_type not in LOSS_REGISTRY:
             raise ValueError(f"unknown loss_type: {cfg.loss_type}")
         if cfg.importance_sampling_level not in ("token", "sequence"):
@@ -332,9 +337,30 @@ class TensorPlayTrainer(BaseTrainer):
         ]
 
     @staticmethod
-    def _logprobs(logits: Any, input_ids: Any) -> Any:
-        """Chunked float32 per-token log-probabilities from ``[B, L, vocab]``."""
-        return rl_token_logprobs(logits, input_ids)
+    def _logprobs(
+        logits: Any,
+        input_ids: Any,
+        *,
+        mask: Any | None = None,
+        chunk_tokens: int = 512,
+        head_weight: Any | None = None,
+        head_bias: Any | None = None,
+        logit_scale: float = 1.0,
+    ) -> Any:
+        """Chunked float32 per-token log-probabilities from logits or ``(hidden, head)``."""
+        if head_weight is not None:
+            return rl_token_logprobs_with_head(
+                logits,
+                input_ids,
+                head_weight,
+                mask=mask,
+                head_bias=head_bias,
+                logit_scale=logit_scale,
+                chunk_tokens=chunk_tokens,
+            )
+        return rl_token_logprobs(
+            logits, input_ids, mask=mask, chunk_tokens=chunk_tokens
+        )
 
     def _keep_tokens(self, batch: RLBatch) -> int:
         """Accumulation weight unit for one (micro)batch.
@@ -342,7 +368,7 @@ class TensorPlayTrainer(BaseTrainer):
         megaTrain normalizes each microbatch by ``keep_i / sum(keep)``. The RL
         objectives need two different units, so this hook encodes them:
 
-        * row-normalized losses (GRPO/SAPO/LUSPO/Dr.GRPO) are weighted by row
+        * row-normalized losses (GRPO/SAPO/LUSPO/Dr.GRPO/GSPO) are weighted by row
           count, because their loss is a mean over rows;
         * every token-normalized objective (BNPO, DAPO, CISPO, VESPO, PPO,
           reverse-KL/OPD) is weighted by its fresh valid token count. Summing
@@ -380,8 +406,42 @@ class TensorPlayTrainer(BaseTrainer):
             if keep and self.version - version <= self.config.max_offpolicy_tokens
         )
 
+    @staticmethod
+    def _unpack_forward_output(raw: Any) -> tuple[Any, Any | None, Any | None, float]:
+        """Support either raw ``logits`` or ``(hidden, head_weight[, head_bias[, logit_scale]])``."""
+        if isinstance(raw, tuple) and 2 <= len(raw) <= 4:
+            hidden = raw[0]
+            head_weight = raw[1]
+            head_bias = raw[2] if len(raw) >= 3 else None
+            logit_scale = float(raw[3]) if len(raw) >= 4 else 1.0
+            return hidden, head_weight, head_bias, logit_scale
+        return raw, None, None, 1.0
+
     def _ref_logprobs(self, tensors: TensorBatch) -> Any:
-        return self._logprobs(self.ref_fn(self.ref_model, tensors), tensors.input_ids)
+        raw = self.ref_fn(self.ref_model, tensors)
+        out, hw, hb, ls = self._unpack_forward_output(raw)
+        return self._logprobs(
+            out,
+            tensors.input_ids,
+            mask=tensors.loss_mask,
+            chunk_tokens=self.config.chunk_tokens,
+            head_weight=hw,
+            head_bias=hb,
+            logit_scale=ls,
+        )
+
+    def _teacher_logprobs(self, tensors: TensorBatch) -> Any:
+        raw = self.teacher_fn(self.teacher_model, tensors)
+        out, hw, hb, ls = self._unpack_forward_output(raw)
+        return self._logprobs(
+            out,
+            tensors.input_ids,
+            mask=tensors.loss_mask,
+            chunk_tokens=self.config.chunk_tokens,
+            head_weight=hw,
+            head_bias=hb,
+            logit_scale=ls,
+        )
 
     def _value_preds(self, tensors: TensorBatch) -> Any:
         return self.value_fn(self.value_model, tensors)
@@ -537,11 +597,16 @@ class TensorPlayTrainer(BaseTrainer):
             None if cfg.loss_type == "cispo" else low
         )
         coef = self.adaptive_kl.coef if self.adaptive_kl else (kl_coef or cfg.kl_coef)
+        is_level = (
+            "sequence"
+            if cfg.loss_type == "gspo"
+            else cfg.importance_sampling_level
+        )
         return {
             "loss_type": cfg.loss_type,
             "epsilon_low": low,
             "epsilon_high": high,
-            "importance_sampling_level": cfg.importance_sampling_level,
+            "importance_sampling_level": is_level,
             "delta": cfg.delta,
             "kl_coef": coef,
             "entropy_coef": cfg.entropy_coef,
@@ -566,6 +631,7 @@ class TensorPlayTrainer(BaseTrainer):
             "kl_type": cfg.kl_type,
             "distill_kl_type": cfg.distill_kl_type,
             "log_ratio_clip": cfg.log_ratio_clip,
+            "chunk_tokens": cfg.chunk_tokens,
         }
 
     def _rl_loss(self, logits, tensors: TensorBatch, *, advantages, **kwargs):
@@ -580,7 +646,12 @@ class TensorPlayTrainer(BaseTrainer):
             if "returns" not in kwargs:
                 raise ValueError("loss_type='ppo' requires per-token returns")
             kwargs["value_preds"] = self._value_preds(tensors)
-        return policy_loss(logits, tensors, advantages, **kwargs)
+        out, hw, hb, ls = self._unpack_forward_output(logits)
+        if hw is not None:
+            kwargs["head_weight"] = hw
+            kwargs["head_bias"] = hb
+            kwargs["logit_scale"] = ls
+        return policy_loss(out, tensors, advantages, **kwargs)
 
     def _microbatch_rl_step(
         self,
@@ -591,13 +662,7 @@ class TensorPlayTrainer(BaseTrainer):
         aux: dict[str, Any],
         dry_run: bool = False,
     ) -> dict[str, float]:
-        """Memory-bounded micro-batched gradient accumulation for RL batches.
-
-        Slices and trims each micro-batch to its true sequence length, releases
-        all per-microbatch logits and autograd references before launching the
-        next forward pass, and reproduces the exact full-batch loss/gradient
-        denominator via ``keep_i / total_keep`` weighting.
-        """
+        """Memory-bounded micro-batched RL step delegating execution to ``StepExecutor``."""
         cfg = self.config
         device = cfg.device
         batch_size = int(batch.size)
@@ -619,123 +684,33 @@ class TensorPlayTrainer(BaseTrainer):
         micro_keeps = [self._keep_tokens(m) for m in micros]
 
         kwargs = dict(loss_kwargs)
-        # Pin Dr.GRPO's fixed_length denominator to the pre-trim batch width
-        # when max_completion_length is unset so per-microbatch trimming is exact.
         if (
-            cfg.loss_type == "dr_grpo"
+            cfg.loss_type in ("dr_grpo", "gspo")
             and kwargs.get("max_completion_length") is None
         ):
             kwargs["max_completion_length"] = full_len
 
-        self.optimizer.zero_grad(set_to_none=True)
-        loss_acc = 0.0
-        diag_acc: dict[str, float] = {}
-        dev_cm = tp.cuda.device(device) if self._device_type == "cuda" else nullcontext()
-
-        for index, ((start, stop), micro, keep) in enumerate(
-            zip(spans, micros, micro_keeps)
-        ):
-            tensors = self.tensor_batch_cls(micro, device=device)
-            if self._amp_enabled:
-                with tp.amp.autocast(
-                    self._device_type, dtype=self._amp_dtype, enabled=True
-                ):
-                    logits = (
-                        self._compiled(tensors.input_ids)
-                        if self._compiled
-                        else self._forward(tensors)
-                    )
-            else:
-                logits = (
-                    self._compiled(tensors.input_ids)
-                    if self._compiled
-                    else self._forward(tensors)
-                )
-
-            fn_kwargs = dict(kwargs)
-            cur_len = int(micro.max_len)
-            for key, value in aux.items():
-                shape = getattr(value, "shape", None)
-                if shape is not None and len(shape) > 0 and int(shape[0]) == batch_size:
-                    sliced = value if single_micro else value[start:stop]
-                    if (
-                        len(shape) >= 2
-                        and int(shape[1]) == full_len
-                        and cur_len < full_len
-                    ):
-                        sliced = sliced[:, :cur_len]
-                    fn_kwargs[key] = sliced
-                else:
-                    fn_kwargs[key] = value
-
-            accumulation_cm = (
-                self._no_sync() if index < len(spans) - 1 else nullcontext()
+        items = [
+            MicroBatchItem(
+                start=s,
+                stop=e,
+                payload=self.tensor_batch_cls(micro, device=device),
+                weight=keep / max(total_keep, 1),
+                trimmed_len=int(micro.max_len),
             )
-            weight = keep / max(total_keep, 1)
-            with dev_cm, accumulation_cm:
-                loss, diag = self._rl_loss(logits, tensors, **fn_kwargs)
-                weighted = loss if weight == 1.0 else loss * weight
-                (
-                    self.scaler.scale(weighted) if self._scaler_enabled else weighted
-                ).backward()
-
-            loss_val = float(
-                (loss.detach().flatten()[0].item())
-                if hasattr(loss, "detach")
-                else float(loss)
-            )
-            loss_acc += loss_val * weight
-            for key, value in diag.items():
-                v_f = float(
-                    (value.detach().flatten()[0].item())
-                    if hasattr(value, "detach")
-                    else float(value)
-                )
-                diag_acc[key] = diag_acc.get(key, 0.0) + v_f * weight
-
-            # Release logits, autograd graph & temporary batch tensors immediately
-            # before the next micro-batch forward starts.
-            del logits, loss, weighted, diag, tensors, fn_kwargs
-
-        if self._scaler_enabled:
-            self.scaler.unscale_(self.optimizer)
-        grad_norm = None
-        if cfg.max_grad_norm is not None:
-            grad_norm = tp.nn.utils.clip_grad_norm_(
-                [
-                    param
-                    for group in self.optimizer.param_groups
-                    for param in group["params"]
-                ],
-                cfg.max_grad_norm,
-            )
-        if not dry_run:
-            if self._scaler_enabled:
-                self.scaler.step(self.optimizer)
-                self.scaler.update()
-            else:
-                self.optimizer.step()
-            if self.scheduler is not None:
-                self.scheduler.step()
-            if self.ema is not None:
-                self.ema.update(self.policy)
-            self.optimizer.zero_grad(set_to_none=True)
-            self.step_count += 1
-
-        metrics: dict[str, float] = {
-            f"train/{key}": val for key, val in diag_acc.items()
-        }
-        metrics["train/loss"] = loss_acc
-        if grad_norm is not None:
-            metrics["train/grad_norm"] = float(
-                grad_norm.detach().flatten()[0].item()
-                if hasattr(grad_norm, "detach")
-                else float(grad_norm)
-            )
-        metrics["train/step"] = float(self.step_count)
-        if self._scaler_enabled:
-            metrics["train/scale"] = float(self.scaler.get_scale())
-        return metrics
+            for (s, e), micro, keep in zip(spans, micros, micro_keeps)
+        ]
+        return self.executor.execute_microbatches(
+            items,
+            loss_fn=self._rl_loss,
+            loss_kwargs=kwargs,
+            aux=aux,
+            batch_size=batch_size,
+            full_len=full_len,
+            dry_run=dry_run,
+            on_device_accum=True,
+            release_micro_refs=True,
+        )
 
     # -- training -------------------------------------------------------
     def update(
@@ -790,14 +765,7 @@ class TensorPlayTrainer(BaseTrainer):
         beta: float | None = None,
         dry_run: bool = False,
     ) -> dict:
-        """One DPO optimizer step over aligned chosen/rejected batches.
-
-        Pairs are accumulated with the same ``no_sync`` / GradScaler / clipping
-        path as :meth:`megatrain.BaseTrainer.train_step`. ``ref_model`` is
-        optional: without it the reference log-probabilities are treated as zero
-        (the implicit-reference DPO variant). Log-probs are summed over response
-        tokens; IPO can optionally length-normalize them.
-        """
+        """One DPO optimizer step delegating accumulation and stepping to ``StepExecutor``."""
         cfg = self.config
         device = cfg.device
         if chosen.size != rejected.size:
@@ -806,30 +774,31 @@ class TensorPlayTrainer(BaseTrainer):
             )
         rows = chosen.size
         spans = self._micro_spans(rows)
+        resolved_beta = cfg.dpo_beta if beta is None else beta
 
-        self.optimizer.zero_grad(set_to_none=True)
-        loss_sum = 0.0
-        diag_accum: dict[str, float] = {}
-        for index, (start, stop) in enumerate(spans):
-            chosen_t = TensorBatch(
-                _slice_batch_trimmed(chosen, start, stop), device=device
+        items = [
+            MicroBatchItem(
+                start=start,
+                stop=stop,
+                payload=(
+                    TensorBatch(_slice_batch_trimmed(chosen, start, stop), device=device),
+                    TensorBatch(_slice_batch_trimmed(rejected, start, stop), device=device),
+                ),
+                weight=(stop - start) / rows,
             )
-            rejected_t = TensorBatch(
-                _slice_batch_trimmed(rejected, start, stop), device=device
-            )
-            with tp.amp.autocast(
-                self._device_type, dtype=self._amp_dtype, enabled=self._amp_enabled
-            ):
-                policy_chosen_logits = (
-                    self._compiled(chosen_t.input_ids)
-                    if self._compiled
-                    else self._forward(chosen_t)
-                )
-                policy_rejected_logits = (
-                    self._compiled(rejected_t.input_ids)
-                    if self._compiled
-                    else self._forward(rejected_t)
-                )
+            for start, stop in spans
+        ]
+
+        def _dpo_forward(pair: tuple[TensorBatch, TensorBatch]) -> tuple[Any, Any]:
+            chosen_t, rejected_t = pair
+            return self._step_forward(chosen_t), self._step_forward(rejected_t)
+
+        def _dpo_loss_fn(
+            outputs: tuple[Any, Any],
+            pair: tuple[TensorBatch, TensorBatch],
+        ) -> tuple[Any, dict[str, Any]]:
+            policy_chosen_logits, policy_rejected_logits = outputs
+            chosen_t, rejected_t = pair
             pc = sequence_logps(
                 policy_chosen_logits, chosen_t.input_ids, chosen_t.loss_mask
             )
@@ -855,74 +824,44 @@ class TensorPlayTrainer(BaseTrainer):
                 if ref_chosen is not None:
                     ref_chosen = ref_chosen / chosen_t.loss_mask.sum(-1).clamp(min=1.0)
                     ref_rejected = ref_rejected / rejected_t.loss_mask.sum(-1).clamp(min=1.0)
-            loss, diag = dpo_loss(
+            return dpo_loss(
                 pc,
                 pr,
                 ref_chosen_logps=ref_chosen,
                 ref_rejected_logps=ref_rejected,
-                beta=cfg.dpo_beta if beta is None else beta,
+                beta=resolved_beta,
                 loss_type=cfg.dpo_loss_type,
                 label_smoothing=cfg.dpo_label_smoothing,
             )
-            weight = (stop - start) / rows
-            accumulation_cm = self._no_sync() if index < len(spans) - 1 else nullcontext()
-            with accumulation_cm:
-                scaled = loss * weight
-                (self.scaler.scale(scaled) if self._scaler_enabled else scaled).backward()
-            loss_sum += float(loss.detach().flatten()[0]) * weight
-            for key, value in diag.items():
-                diag_accum[key] = diag_accum.get(key, 0.0) + float(
-                    value.detach().flatten()[0]
-                ) * weight
-            del (
-                chosen_t,
-                rejected_t,
-                policy_chosen_logits,
-                policy_rejected_logits,
-                pc,
-                pr,
-                ref_chosen,
-                ref_rejected,
-                loss,
-                diag,
-                scaled,
-            )
-        if self._scaler_enabled:
-            self.scaler.unscale_(self.optimizer)
-        if cfg.max_grad_norm is not None:
-            tp.nn.utils.clip_grad_norm_(
-                [
-                    param
-                    for group in self.optimizer.param_groups
-                    for param in group["params"]
-                ],
-                cfg.max_grad_norm,
-            )
-        if not dry_run:
-            if self._scaler_enabled:
-                self.scaler.step(self.optimizer)
-                self.scaler.update()
-            else:
-                self.optimizer.step()
-            if self.scheduler is not None:
-                self.scheduler.step()
-            self.optimizer.zero_grad(set_to_none=True)
-            self.step_count += 1
-        metrics = {f"dpo/{key}": value for key, value in diag_accum.items()}
-        metrics["train/loss"] = loss_sum
-        metrics["train/step"] = float(self.step_count)
+
+        raw = self.executor.execute_microbatches(
+            items,
+            loss_fn=_dpo_loss_fn,
+            forward_override=_dpo_forward,
+            batch_size=rows,
+            dry_run=dry_run,
+            release_micro_refs=True,
+            use_device_context=False,
+        )
+        metrics: dict[str, float] = {}
+        for key, value in raw.items():
+            if key in ("train/loss", "train/step", "train/scale", "train/grad_norm"):
+                metrics[key] = value
+            elif key.startswith("train/"):
+                metrics[f"dpo/{key[len('train/'):]}"] = value
+        metrics["dpo/loss"] = raw["train/loss"]
         metrics["train/version"] = float(self.version)
         return metrics
 
-    # -- checkpoint / resume --------------------------------------------
+    # -- checkpoint / resume (DCP artifacts) -----------------------------
     def checkpoint_artifacts(self) -> dict[str, Any]:
         if self.value_model is None:
             return {}
-        return {"value.mega": self.value_model.state_dict()}
+        return {"value": self.value_model.state_dict()}
 
-    def load_checkpoint_artifacts(self, root: Path, files: dict[str, str]) -> None:
-        if self.value_model is not None and "value.mega" in files:
-            self.value_model.load_state_dict(tp.load(root / "value.mega"))
+    def load_checkpoint_artifacts(self, artifacts: dict[str, Any]) -> None:
+        if self.value_model is not None and "value" in artifacts:
+            self.value_model.load_state_dict(artifacts["value"])
 
     def save_checkpoint(
         self,
