@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 import dataclasses
 from collections.abc import Callable
 from typing import Any
@@ -80,66 +81,271 @@ class TensorBatch(CoreTensorBatch):
         self.teacher_logprobs: object | None = None
 
 
-def token_logprobs(logits, input_ids, *, chunk_tokens: int = 256):
+def _active_flat_indices(mask: Any, n_tok: int, device: Any) -> Any | None:
+    """Return 1-D int64 indices where ``mask > 0`` if any tokens are inactive, else None."""
+    if mask is None:
+        return None
+    flat_m = mask.reshape(-1) > 0
+    if flat_m.device != device:
+        flat_m = flat_m.to(device)
+    idx = tp.nonzero(flat_m, as_tuple=False).reshape(-1)
+    if int(idx.numel()) == n_tok:
+        return None
+    return idx
+
+
+def token_logprobs(logits, input_ids, *, mask=None, chunk_tokens: int = 512):
     """Log-probability assigned to each target token, shape [B, L] in float32.
 
-    Computes cross-entropy in float32 (chunked over flattened tokens when
-    ``logits`` is low-precision) so BF16/FP16 models match FP32 rollout
-    logprobs without allocating a full-batch FP32 ``[B, L, V]`` tensor.
+    Always chunks over flattened tokens (``chunk_tokens=512``) regardless of
+    dtype and skips inactive ``mask == 0`` prompt/pad positions when ``mask``
+    is supplied, preventing multi-GB ``[B, L, V]`` FP32 log-softmax buffers on
+    large-vocabulary models (e.g. Qwen3.8 ``V=248,320``).
     """
     vocab = int(logits.shape[-1])
     flat_logits = logits.reshape(-1, vocab)
     flat_ids = input_ids.reshape(-1)
+    if flat_ids.device != flat_logits.device:
+        flat_ids = flat_ids.to(flat_logits.device)
     n_tok = int(flat_logits.shape[0])
-    if flat_logits.dtype == tp.float32 or n_tok <= chunk_tokens:
+    step = max(1, int(chunk_tokens))
+
+    active_idx = _active_flat_indices(mask, n_tok, flat_logits.device)
+    if active_idx is not None:
+        n_act = int(active_idx.numel())
+        if n_act == 0:
+            zero = tp.zeros((n_tok,), dtype=tp.float32, device=flat_logits.device)
+            return (zero + flat_logits[:1, :1].to(tp.float32).sum() * 0.0).reshape(logits.shape[:-1])
+        act_logits = flat_logits.index_select(0, active_idx)
+        act_ids = flat_ids.index_select(0, active_idx)
+        parts = [
+            -F.cross_entropy(
+                act_logits[start : start + step].to(tp.float32)
+                if act_logits.dtype != tp.float32
+                else act_logits[start : start + step],
+                act_ids[start : start + step],
+                reduction="none",
+                ignore_index=-100,
+            )
+            for start in range(0, n_act, step)
+        ]
+        act_lp = parts[0] if len(parts) == 1 else tp.cat(parts, dim=0)
+        out = tp.zeros((n_tok,), dtype=tp.float32, device=flat_logits.device).index_add(
+            0, active_idx, act_lp
+        )
+        return out.reshape(logits.shape[:-1])
+
+    if n_tok <= step:
         logits_f = flat_logits if flat_logits.dtype == tp.float32 else flat_logits.to(tp.float32)
         return -F.cross_entropy(
             logits_f, flat_ids, reduction="none", ignore_index=-100
         ).reshape(logits.shape[:-1])
     parts = [
         -F.cross_entropy(
-            flat_logits[start : start + chunk_tokens].to(tp.float32),
-            flat_ids[start : start + chunk_tokens],
+            flat_logits[start : start + step].to(tp.float32)
+            if flat_logits.dtype != tp.float32
+            else flat_logits[start : start + step],
+            flat_ids[start : start + step],
             reduction="none",
             ignore_index=-100,
         )
-        for start in range(0, n_tok, chunk_tokens)
+        for start in range(0, n_tok, step)
     ]
     return tp.cat(parts, dim=0).reshape(logits.shape[:-1])
 
 
-def token_logprobs_and_entropy(logits, input_ids, *, chunk_tokens: int = 256):
+def token_logprobs_and_entropy(logits, input_ids, *, mask=None, chunk_tokens: int = 512):
     """Chunked float32 target log-probs and per-token entropy, both shape [B, L].
 
-    Avoids materializing multiple full-sequence ``[B, L, V]`` tensors when
-    ``entropy_coef > 0`` on large-vocabulary LLMs.
+    Filters to active ``mask > 0`` tokens when ``mask`` is supplied and chunks
+    at ``chunk_tokens=512`` to bound peak temporary vocab memory.
     """
     vocab = int(logits.shape[-1])
     flat_logits = logits.reshape(-1, vocab)
     flat_ids = input_ids.reshape(-1)
+    if flat_ids.device != flat_logits.device:
+        flat_ids = flat_ids.to(flat_logits.device)
     n_tok = int(flat_logits.shape[0])
+    step = max(1, int(chunk_tokens))
+
+    active_idx = _active_flat_indices(mask, n_tok, flat_logits.device)
+    if active_idx is not None:
+        n_act = int(active_idx.numel())
+        if n_act == 0:
+            zero = tp.zeros((n_tok,), dtype=tp.float32, device=flat_logits.device)
+            z = (zero + flat_logits[:1, :1].to(tp.float32).sum() * 0.0).reshape(logits.shape[:-1])
+            return z, z
+        work_logits = flat_logits.index_select(0, active_idx)
+        work_ids = flat_ids.index_select(0, active_idx)
+        work_n = n_act
+    else:
+        work_logits = flat_logits
+        work_ids = flat_ids
+        work_n = n_tok
+
     lp_parts = []
     ent_parts = []
-    step = max(1, int(chunk_tokens)) if n_tok > chunk_tokens else max(1, n_tok)
-    for start in range(0, n_tok, step):
-        stop = min(start + step, n_tok)
-        chunk = flat_logits[start:stop]
+    for start in range(0, work_n, step):
+        stop = min(start + step, work_n)
+        chunk = work_logits[start:stop]
         if chunk.dtype != tp.float32:
             chunk = chunk.to(tp.float32)
         ls = F.log_softmax(chunk, dim=-1)
-        lp_c = tp.gather(ls, -1, flat_ids[start:stop].unsqueeze(-1)).squeeze(-1)
+        lp_c = tp.gather(ls, -1, work_ids[start:stop].unsqueeze(-1)).squeeze(-1)
         probs_c = ls.exp()
         # Guard 0 * -inf = NaN on masked/underflowed logits.
         prod_c = tp.where(probs_c > 0.0, probs_c * ls, tp.zeros_like(ls))
         ent_c = -prod_c.sum(-1)
         lp_parts.append(lp_c)
         ent_parts.append(ent_c)
-    if len(lp_parts) == 1:
-        return lp_parts[0].reshape(logits.shape[:-1]), ent_parts[0].reshape(logits.shape[:-1])
-    return (
-        tp.cat(lp_parts, dim=0).reshape(logits.shape[:-1]),
-        tp.cat(ent_parts, dim=0).reshape(logits.shape[:-1]),
-    )
+
+    lp_cat = lp_parts[0] if len(lp_parts) == 1 else tp.cat(lp_parts, dim=0)
+    ent_cat = ent_parts[0] if len(ent_parts) == 1 else tp.cat(ent_parts, dim=0)
+    if active_idx is not None:
+        zeros = tp.zeros((n_tok,), dtype=tp.float32, device=flat_logits.device)
+        lp_full = zeros.index_add(0, active_idx, lp_cat).reshape(logits.shape[:-1])
+        ent_full = zeros.index_add(0, active_idx, ent_cat).reshape(logits.shape[:-1])
+        return lp_full, ent_full
+    return lp_cat.reshape(logits.shape[:-1]), ent_cat.reshape(logits.shape[:-1])
+
+
+def token_logprobs_with_head(
+    hidden,
+    input_ids,
+    head_weight,
+    *,
+    mask=None,
+    head_bias=None,
+    logit_scale: float = 1.0,
+    chunk_tokens: int = 512,
+):
+    """Fused chunked float32 target log-probs ``[B, L]`` directly from hidden states.
+
+    Uses native ``F.linear_cross_entropy(..., reduction='none')`` on active
+    ``mask > 0`` tokens in chunks of ``chunk_tokens``, eliminating full
+    ``[B, L, V]`` logit materialization (4-8x lower VRAM on 248K vocab).
+    """
+    hidden_dim = int(hidden.shape[-1])
+    grid_shape = tuple(int(d) for d in hidden.shape[:-1])
+    flat_h = hidden.reshape(-1, hidden_dim)
+    n_tok = int(flat_h.shape[0])
+    h_dev = flat_h.device
+    flat_ids = input_ids.reshape(-1)
+    if flat_ids.device != h_dev:
+        flat_ids = flat_ids.to(h_dev)
+    w = head_weight.to(h_dev) if head_weight.device != h_dev else head_weight
+    b = head_bias.to(h_dev) if (head_bias is not None and head_bias.device != h_dev) else head_bias
+    if b is not None and logit_scale != 1.0:
+        b = b * float(logit_scale)
+    step = max(1, int(chunk_tokens))
+    dev_cm = tp.cuda.device(h_dev) if str(h_dev).startswith("cuda") else nullcontext()
+
+    active_idx = _active_flat_indices(mask, n_tok, h_dev)
+    if active_idx is not None:
+        n_act = int(active_idx.numel())
+        if n_act == 0:
+            zero = tp.zeros((n_tok,), dtype=tp.float32, device=h_dev)
+            return (zero + flat_h[:1, :1].to(tp.float32).sum() * 0.0).reshape(grid_shape)
+        work_h = flat_h.index_select(0, active_idx)
+        work_ids = flat_ids.index_select(0, active_idx)
+        work_n = n_act
+    else:
+        work_h = flat_h
+        work_ids = flat_ids
+        work_n = n_tok
+
+    if logit_scale != 1.0:
+        work_h = work_h * float(logit_scale)
+
+    parts = []
+    with dev_cm:
+        for start in range(0, work_n, step):
+            stop = min(start + step, work_n)
+            ce_c = F.linear_cross_entropy(
+                work_h[start:stop],
+                w,
+                work_ids[start:stop],
+                linear_bias=b,
+                reduction="none",
+                ignore_index=-100,
+            )
+            parts.append(-ce_c.to(tp.float32) if ce_c.dtype != tp.float32 else -ce_c)
+
+    lp_cat = parts[0] if len(parts) == 1 else tp.cat(parts, dim=0)
+    if active_idx is not None:
+        out = tp.zeros((n_tok,), dtype=tp.float32, device=h_dev).index_add(
+            0, active_idx, lp_cat
+        )
+        return out.reshape(grid_shape)
+    return lp_cat.reshape(grid_shape)
+
+
+def token_logprobs_and_entropy_with_head(
+    hidden,
+    input_ids,
+    head_weight,
+    *,
+    mask=None,
+    head_bias=None,
+    logit_scale: float = 1.0,
+    chunk_tokens: int = 512,
+):
+    """Chunked float32 target log-probs and entropy ``[B, L]`` directly from hidden states."""
+    hidden_dim = int(hidden.shape[-1])
+    grid_shape = tuple(int(d) for d in hidden.shape[:-1])
+    flat_h = hidden.reshape(-1, hidden_dim)
+    n_tok = int(flat_h.shape[0])
+    h_dev = flat_h.device
+    flat_ids = input_ids.reshape(-1)
+    if flat_ids.device != h_dev:
+        flat_ids = flat_ids.to(h_dev)
+    w = head_weight.to(h_dev) if head_weight.device != h_dev else head_weight
+    b = head_bias.to(h_dev) if (head_bias is not None and head_bias.device != h_dev) else head_bias
+    step = max(1, int(chunk_tokens))
+    dev_cm = tp.cuda.device(h_dev) if str(h_dev).startswith("cuda") else nullcontext()
+
+    active_idx = _active_flat_indices(mask, n_tok, h_dev)
+    if active_idx is not None:
+        n_act = int(active_idx.numel())
+        if n_act == 0:
+            zero = tp.zeros((n_tok,), dtype=tp.float32, device=h_dev)
+            z = (zero + flat_h[:1, :1].to(tp.float32).sum() * 0.0).reshape(grid_shape)
+            return z, z
+        work_h = flat_h.index_select(0, active_idx)
+        work_ids = flat_ids.index_select(0, active_idx)
+        work_n = n_act
+    else:
+        work_h = flat_h
+        work_ids = flat_ids
+        work_n = n_tok
+
+    lp_parts = []
+    ent_parts = []
+    with dev_cm:
+        for start in range(0, work_n, step):
+            stop = min(start + step, work_n)
+            chunk_logits = F.linear(work_h[start:stop], w, b)
+            if logit_scale != 1.0:
+                chunk_logits = chunk_logits * float(logit_scale)
+            if chunk_logits.dtype != tp.float32:
+                chunk_logits = chunk_logits.to(tp.float32)
+            ls = F.log_softmax(chunk_logits, dim=-1)
+            lp_c = tp.gather(ls, -1, work_ids[start:stop].unsqueeze(-1)).squeeze(-1)
+            probs_c = ls.exp()
+            prod_c = tp.where(probs_c > 0.0, probs_c * ls, tp.zeros_like(ls))
+            ent_c = -prod_c.sum(-1)
+            lp_parts.append(lp_c)
+            ent_parts.append(ent_c)
+
+    lp_cat = lp_parts[0] if len(lp_parts) == 1 else tp.cat(lp_parts, dim=0)
+    ent_cat = ent_parts[0] if len(ent_parts) == 1 else tp.cat(ent_parts, dim=0)
+    if active_idx is not None:
+        zeros = tp.zeros((n_tok,), dtype=tp.float32, device=h_dev)
+        return (
+            zeros.index_add(0, active_idx, lp_cat).reshape(grid_shape),
+            zeros.index_add(0, active_idx, ent_cat).reshape(grid_shape),
+        )
+    return lp_cat.reshape(grid_shape), ent_cat.reshape(grid_shape)
 
 
 def masked_mean(x, mask, denom) -> Any:

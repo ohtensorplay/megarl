@@ -131,7 +131,7 @@ def _run_three_mega_closed_loop(tmp_path: Path, *, device: str, dtype_name: str)
 
     # 1. Prove megaTrain shares mega_spec SSOT with zero megainfer/serving imports.
     ws_root = Path(__file__).resolve().parents[2]
-    megamodels_root = ws_root / "megaModels"
+    megamodel_root = ws_root / "megaModel"
     megatrain_root = next(
         (p for p in (ws_root / "megaTrain", ws_root / "megatrain") if p.is_dir()),
         ws_root / "megaTrain",
@@ -140,7 +140,7 @@ def _run_three_mega_closed_loop(tmp_path: Path, *, device: str, dtype_name: str)
     env["PYTHONPATH"] = os.pathsep.join(
         (
             str(ws_root / "tensorplay-main"),
-            str(megamodels_root / "src"),
+            str(megamodel_root / "src"),
             str(megatrain_root / "src"),
         )
     )

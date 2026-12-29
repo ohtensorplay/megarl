@@ -3,7 +3,7 @@
 Every algorithm family lives in its own focused module and registers itself via
 :func:`register_loss`:
 
-* ``clipped.py`` — ``grpo``, ``bnpo``, ``dr_grpo``, ``dapo``, ``ppo``
+* ``clipped.py`` — ``grpo``, ``bnpo``, ``dr_grpo``, ``dapo``, ``gspo``, ``ppo``
 * ``ratio_weighted.py`` — ``cispo``, ``sapo``, ``luspo``, ``vespo``
 * ``distill.py`` — ``reverse_kl``, ``opd``
 * ``diffusion.py`` — ``diffu_grpo``, ``wd1``
@@ -36,6 +36,8 @@ from ._common import (
     register_loss,
     token_logprobs,
     token_logprobs_and_entropy,
+    token_logprobs_and_entropy_with_head,
+    token_logprobs_with_head,
 )
 
 # Register all built-in objective families on package import.
@@ -276,6 +278,10 @@ def policy_loss(
     ref_logprobs=None,
     kl_type: str = "k3",
     log_ratio_clip: float = 5.0,
+    chunk_tokens: int = 512,
+    head_weight=None,
+    head_bias=None,
+    logit_scale: float = 1.0,
     **loss_options: Any,
 ) -> tuple[Any, dict[str, Any]]:
     """Compute ``(scalar loss, diagnostics dict of tensors)`` via the loss registry.
@@ -301,20 +307,52 @@ def policy_loss(
         )
     )
 
-    log_softmax = None
-    entropy_tokens = None
-    if entropy_coef:
-        new_logprobs, entropy_tokens = token_logprobs_and_entropy(
-            logits, tensors.input_ids
-        )
-    else:
-        new_logprobs = token_logprobs(logits, tensors.input_ids)
-
     mask = tensors.loss_mask
     if extra_mask is not None:
         em = extra_mask if extra_mask.dtype == mask.dtype else extra_mask.to(mask.dtype)
         mask = mask * em
+
+    log_softmax = None
+    entropy_tokens = None
+    if head_weight is not None:
+        if entropy_coef:
+            new_logprobs, entropy_tokens = token_logprobs_and_entropy_with_head(
+                logits,
+                tensors.input_ids,
+                head_weight,
+                mask=mask,
+                head_bias=head_bias,
+                logit_scale=logit_scale,
+                chunk_tokens=chunk_tokens,
+            )
+        else:
+            new_logprobs = token_logprobs_with_head(
+                logits,
+                tensors.input_ids,
+                head_weight,
+                mask=mask,
+                head_bias=head_bias,
+                logit_scale=logit_scale,
+                chunk_tokens=chunk_tokens,
+            )
+    elif entropy_coef:
+        new_logprobs, entropy_tokens = token_logprobs_and_entropy(
+            logits, tensors.input_ids, mask=mask, chunk_tokens=chunk_tokens
+        )
+    else:
+        new_logprobs = token_logprobs(
+            logits, tensors.input_ids, mask=mask, chunk_tokens=chunk_tokens
+        )
+
     old = old_logprobs if old_logprobs is not None else tensors.old_logprobs
+    if old.device != new_logprobs.device:
+        old = old.to(new_logprobs.device)
+    if mask.device != new_logprobs.device:
+        mask = mask.to(new_logprobs.device)
+    if ref_logprobs is not None and ref_logprobs.device != new_logprobs.device:
+        ref_logprobs = ref_logprobs.to(new_logprobs.device)
+    if advantages.device != new_logprobs.device:
+        advantages = advantages.to(new_logprobs.device)
     if tuple(old.shape) != tuple(new_logprobs.shape):
         raise ValueError(
             f"old_logprobs shape {tuple(old.shape)} != logits token grid {tuple(new_logprobs.shape)}"
@@ -345,6 +383,10 @@ def policy_loss(
         per_token_kl = None
     adv = as_token_advantages(advantages, new_logprobs)
 
+    effective_is_level = (
+        "sequence" if loss_type == "gspo" else importance_sampling_level
+    )
+
     ctx = LossContext(
         loss_type=loss_type,
         logits=logits,
@@ -371,7 +413,7 @@ def policy_loss(
         _row_mask_sum=None,
         _ref_logprobs=ref,
         _kl_type=kl_type,
-        _importance_sampling_level=importance_sampling_level,
+        _importance_sampling_level=effective_is_level,
         _supports_delta_clip=spec.supports_delta_clip,
         log_ratio_clip=float(log_ratio_clip),
     )
@@ -420,7 +462,7 @@ def policy_loss(
         adv_det,
         behavior_det,
         old.detach(),
-        importance_sampling_level,
+        effective_is_level,
         delta,
         spec.supports_delta_clip,
         float(log_ratio_clip),
@@ -443,4 +485,7 @@ __all__ = [
     "policy_loss",
     "register_loss",
     "token_logprobs",
+    "token_logprobs_and_entropy",
+    "token_logprobs_and_entropy_with_head",
+    "token_logprobs_with_head",
 ]

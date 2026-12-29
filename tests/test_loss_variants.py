@@ -275,3 +275,143 @@ def test_dr_grpo_degenerate_empty_mask_and_bf16_logits():
     assert math.isclose(float(loss_empty.detach()), 0.0, abs_tol=1e-6)
     loss_empty.backward()
     assert logits_zero.grad is not None and bool(tp.isfinite(logits_zero.grad).all())
+
+
+def test_gspo_exact_sequence_ratio_and_uniform_token_gradients():
+    import subprocess
+    import sys
+
+    probe = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import sys, megarl; from megarl.losses import LOSS_TYPES, policy_loss; "
+            "assert 'gspo' in LOSS_TYPES; assert 'torch' not in sys.modules",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert probe.returncode == 0, f"Zero-torch probe failed: {probe.stderr}"
+    assert "gspo" in LOSS_TYPES
+
+    # Tokens within each sequence have different old_logprobs so token-level ratios
+    # differ across positions, while GSPO uses one geometric-mean sequence ratio s_i.
+    old_lp = [[-1.7, -2.3, -2.0], [-2.4, -1.8]]
+    tensors, logits = tensors_and_logits(old_logprobs=old_lp)
+    max_comp_len = 4
+    loss, diag = policy_loss(
+        logits,
+        tensors,
+        ADVANTAGES,
+        loss_type="gspo",
+        epsilon_low=0.2,
+        epsilon_high=0.28,
+        max_completion_length=max_comp_len,
+    )
+
+    # Exact manual calculation:
+    new_lp_val = math.log(1.0 / 8.0)
+    seq0_log_r = sum(new_lp_val - o for o in old_lp[0]) / len(old_lp[0])
+    seq1_log_r = sum(new_lp_val - o for o in old_lp[1]) / len(old_lp[1])
+    s0 = math.exp(seq0_log_r)
+    s1 = math.exp(seq1_log_r)
+    c0 = min(max(s0, 0.8), 1.28)
+    c1 = min(max(s1, 0.8), 1.28)
+    # Row 0: 3 active tokens, A=+1; Row 1: 2 active tokens, A=-1. Fixed-length denom = B * W.
+    term0 = -min(s0 * 1.0, c0 * 1.0) * 3.0
+    term1 = -min(s1 * (-1.0), c1 * (-1.0)) * 2.0
+    expected_loss = (term0 + term1) / (2.0 * max_comp_len)
+    assert math.isclose(float(loss.detach()), expected_loss, abs_tol=1e-6)
+    assert math.isclose(
+        float(diag["gspo_seq_ratio_mean"].detach()), 0.5 * (s0 + s1), abs_tol=1e-6
+    )
+    assert math.isclose(
+        float(diag["mean_ratio"].detach()), (3.0 * s0 + 2.0 * s1) / 5.0, abs_tol=1e-6
+    )
+
+    # Backward: every active token in a sequence must receive identical gradient magnitude
+    # regardless of its individual token-level ratio (proving sequence-level ratio weighting).
+    loss.backward()
+    assert logits.grad is not None and bool(tp.isfinite(logits.grad).all())
+    # Check active response positions for row 0 (positions 2, 3, 4; prompt length is 2).
+    g0 = [float(logits.grad[0, pos].abs().sum()) for pos in (2, 3, 4)]
+    assert math.isclose(g0[0], g0[1], rel_tol=1e-5, abs_tol=1e-6)
+    assert math.isclose(g0[1], g0[2], rel_tol=1e-5, abs_tol=1e-6)
+    # Prompt positions (0, 1) must have zero gradient.
+    assert float(logits.grad[0, 0].abs().sum()) == 0.0
+    assert float(logits.grad[0, 1].abs().sum()) == 0.0
+
+
+def test_gspo_asymmetric_clip_higher_and_delta_cap():
+    # High sequence ratio (> 1 + eps_high) on positive advantage tests Clip-Higher asymmetry.
+    tensors, _ = tensors_and_logits(old_logprobs=[[-3.5] * 3, [-3.5] * 2])
+    logits = tp.zeros(
+        (tensors.input_ids.shape[0], tensors.input_ids.shape[1], 8), dtype=tp.float32
+    )
+    pos_adv = tp.tensor([1.0, 1.0], dtype=tp.float32)
+    sym_loss, _ = policy_loss(
+        logits, tensors, pos_adv, loss_type="gspo", epsilon_low=0.2, epsilon_high=0.2
+    )
+    higher_loss, _ = policy_loss(
+        logits, tensors, pos_adv, loss_type="gspo", epsilon_low=0.2, epsilon_high=0.6
+    )
+    assert float(higher_loss.detach()) < float(sym_loss.detach())
+
+    # INTELLECT-2 delta cap bounds sequence-level ratio s_i <= delta.
+    _, diag_delta = policy_loss(
+        logits, tensors, ADVANTAGES, loss_type="gspo", delta=2.0
+    )
+    assert float(diag_delta["gspo_seq_ratio_mean"].detach()) <= 2.0 + 1e-6
+    assert float(diag_delta["mean_ratio"].detach()) <= 2.0 + 1e-6
+
+
+def test_gspo_extreme_log_ratios_and_bf16_have_finite_gradients():
+    # Extreme positive and negative log ratios (+98 and -98) must clamp to [-10, 10] safely.
+    tensors, logits = tensors_and_logits(old_logprobs=[[-100.0] * 3, [100.0] * 2])
+    loss, diag = policy_loss(
+        logits,
+        tensors,
+        ADVANTAGES,
+        loss_type="gspo",
+        epsilon_low=0.2,
+        epsilon_high=0.28,
+        delta=3.0,
+        kl_coef=0.02,
+        kl_type="low_var_kl",
+    )
+    assert math.isfinite(float(loss.detach()))
+    assert float(diag["gspo_seq_ratio_mean"].detach()) <= 3.0 + 1e-6
+    loss.backward()
+    assert logits.grad is not None and bool(tp.isfinite(logits.grad).all())
+
+    # Without delta, clamp to [-10, 10] still keeps s_i <= exp(10) and gradients strictly finite.
+    _, logits_no_delta = tensors_and_logits(old_logprobs=[[-100.0] * 3, [100.0] * 2])
+    loss_nd, diag_nd = policy_loss(
+        logits_no_delta, tensors, ADVANTAGES, loss_type="gspo"
+    )
+    assert math.isfinite(float(loss_nd.detach()))
+    assert float(diag_nd["gspo_seq_ratio_mean"].detach()) <= math.exp(10.0) + 1e-3
+    loss_nd.backward()
+    assert logits_no_delta.grad is not None and bool(tp.isfinite(logits_no_delta.grad).all())
+
+    # BF16 logits must also remain finite and differentiable.
+    logits_bf16 = tp.randn(
+        (tensors.input_ids.shape[0], tensors.input_ids.shape[1], 8),
+        dtype=tp.bfloat16,
+        requires_grad=True,
+    )
+    loss_bf16, _ = policy_loss(
+        logits_bf16,
+        tensors,
+        ADVANTAGES,
+        loss_type="gspo",
+        epsilon_low=0.2,
+        epsilon_high=0.28,
+        delta=3.0,
+        kl_coef=0.02,
+        kl_type="low_var_kl",
+    )
+    assert math.isfinite(float(loss_bf16.detach()))
+    loss_bf16.backward()
+    assert logits_bf16.grad is not None and bool(tp.isfinite(logits_bf16.grad).all())
