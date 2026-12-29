@@ -2,8 +2,20 @@ name: Lint
 
 on:
   pull_request:
+    paths-ignore:
+      - "docs/**"
+      - "devdoc/**"
+      - "**/*.md"
+      - "AGENTS.md"
+      - "LICENSE*"
   push:
     branches: [main]
+    paths-ignore:
+      - "docs/**"
+      - "devdoc/**"
+      - "**/*.md"
+      - "AGENTS.md"
+      - "LICENSE*"
   workflow_dispatch:
 
 permissions:
@@ -40,6 +52,10 @@ jobs:
         with:
           repository: ohtensorplay/tensorplay-observability
           path: tensorplay-observability
+      - uses: actions/checkout@v4
+        with:
+          repository: ohtensorplay/megainfer
+          path: megaInfer
       # PyO3 0.22 supports Python up to 3.13; the runner default (3.14) makes
       # its build script fail even for crates that do not use PyO3 directly.
       - uses: actions/setup-python@v5

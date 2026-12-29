@@ -3,8 +3,20 @@ name: Tests
 on:
   pull_request:
     branches: [main]
+    paths-ignore:
+      - "docs/**"
+      - "devdoc/**"
+      - "**/*.md"
+      - "AGENTS.md"
+      - "LICENSE*"
   push:
     branches: [main]
+    paths-ignore:
+      - "docs/**"
+      - "devdoc/**"
+      - "**/*.md"
+      - "AGENTS.md"
+      - "LICENSE*"
   workflow_dispatch:
 
 permissions:
@@ -22,6 +34,9 @@ jobs:
     env:
       # TensorPlay dev wheels live on this index, not on PyPI.
       PIP_EXTRA_INDEX_URL: ${{ vars.PIP_EXTRA_INDEX_URL || secrets.PIP_EXTRA_INDEX_URL || 'https://download.tensorplay.cn/simple' }}
+      PIP_DEFAULT_TIMEOUT: "120"
+      PIP_RETRIES: "5"
+      UV_HTTP_TIMEOUT: "120"
       # Optional override; when empty, the install step resolves the newest
       # CPU wheel from PIP_EXTRA_INDEX_URL (nightly only retains one day).
       TENSORPLAY_SPEC: ${{ vars.TENSORPLAY_SPEC || secrets.TENSORPLAY_SPEC || '' }}
@@ -37,10 +52,12 @@ jobs:
         with:
           repository: ohtensorplay/megatrain
           path: megatrain
+      # megarl/rust/Cargo.toml references ../../megaInfer/rust/control-plane/...
+      # (case-sensitive on Linux), so the checkout directory must be megaInfer.
       - uses: actions/checkout@v4
         with:
           repository: ohtensorplay/megainfer
-          path: megainfer
+          path: megaInfer
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -50,22 +67,36 @@ jobs:
           workspaces: megarl/rust
       - name: Install megaRL with test extras
         run: |
-          python -m pip install --upgrade pip
+          set -euo pipefail
+          pip_retry() {
+            local attempt
+            for attempt in 1 2 3 4; do
+              if python -m pip install --disable-pip-version-check "$@"; then
+                return 0
+              fi
+              if (( attempt < 4 )); then
+                echo "pip install failed (attempt ${attempt}/4); retrying..." >&2
+                sleep "$((attempt * 5))"
+              fi
+            done
+            return 1
+          }
           spec="$TENSORPLAY_SPEC"
           if [ -z "$spec" ]; then
-            spec="$(curl -fsSL "${PIP_EXTRA_INDEX_URL%/}/tensorplay/" 2>/dev/null | python -c 'import re,sys; html=sys.stdin.read().replace("%2B","+"); vers=sorted(set(re.findall(r"tensorplay-(1\.\d+\.0\.dev\d+)\+cpu-cp312-cp312-manylinux", html))); print(f"tensorplay=={vers[-1]}+cpu" if vers else "")' || true)"
+            spec="$(curl -fsSL --retry 4 --retry-delay 3 --connect-timeout 20 --max-time 60 "${PIP_EXTRA_INDEX_URL%/}/tensorplay/" 2>/dev/null | python -c 'import re,sys; html=sys.stdin.read().replace("%2B","+"); vers=sorted(set(re.findall(r"tensorplay-(1\.\d+\.0\.dev\d+)\+cpu-cp312-cp312-manylinux", html))); print(f"tensorplay=={vers[-1]}+cpu" if vers else "")' || true)"
           fi
           if [ -n "$spec" ]; then
             echo "Installing TensorPlay spec: $spec"
-            python -m pip install --pre "$spec"
+            pip_retry --pre "$spec"
           else
             echo "Installing TensorPlay fallback: tensorplay==1.3.0 (PyPI CPU)"
-            env -u PIP_EXTRA_INDEX_URL python -m pip install "tensorplay==1.3.0"
+            env -u PIP_EXTRA_INDEX_URL python -m pip install --disable-pip-version-check "tensorplay==1.3.0"
           fi
-          python -m pip install -e ./tensorplay-observability
-          python -m pip install --no-deps -e ./megatrain
-          python -m pip install -e "./megarl[test]"
-          python -m pip install "megatensors>=0.0.5" "tokenizers>=0.22,<1" "orjson>=3.10" "pillow>=10.0" "fastapi>=0.115" "httpx>=0.27" "jinja2>=3.1"
+          pip_retry -e ./tensorplay-observability
+          pip_retry -e ./megatrain/packages/mega-model
+          pip_retry --no-deps -e ./megatrain
+          pip_retry -e "./megarl[test]"
+          pip_retry "megatensors>=0.0.5" "tokenizers>=0.22,<1" "orjson>=3.10" "pillow>=10.0" "fastapi>=0.115" "httpx>=0.27" "jinja2>=3.1"
       # The gateway tests spawn the compiled Rust binary; maturin only builds
       # the Python extension, so build the binary explicitly.
       - name: Build Rust gateway binary
@@ -77,7 +108,7 @@ jobs:
       - name: pytest
         working-directory: megarl
         env:
-          PYTHONPATH: ${{ github.workspace }}/megainfer/src
+          PYTHONPATH: ${{ github.workspace }}/megaInfer/src
         run: python -m pytest tests -q
 
   rust:
@@ -92,6 +123,10 @@ jobs:
         with:
           repository: ohtensorplay/tensorplay-observability
           path: tensorplay-observability
+      - uses: actions/checkout@v4
+        with:
+          repository: ohtensorplay/megainfer
+          path: megaInfer
       # Pin 3.13: PyO3 0.22's build script rejects the runner's Python 3.14.
       - uses: actions/setup-python@v5
         with:
