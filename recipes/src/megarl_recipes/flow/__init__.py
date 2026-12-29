@@ -15,7 +15,7 @@ the Rust control plane.
 
 from __future__ import annotations
 
-from mega_recipes.dllm.algorithms.continuous import (
+from megarl_recipes.dllm.algorithms.continuous import (
     AsyncFlowController,
     FlowBatch,
     FlowConfig,

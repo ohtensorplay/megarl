@@ -1,6 +1,6 @@
 # Copyright 2026 TensorPlay Authors
 # SPDX-License-Identifier: Apache-2.0
-"""Tests for deterministic diffusion rollout collection & chunked distillation in megarl.flow."""
+"""Tests for deterministic diffusion rollout collection & chunked distillation in megarl_recipes.flow."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ import tensorplay as tp
 
 from mega_models.diffusion import UnifiedDiffusionScheduler, UniversalUNet2D
 from mega_spec.diffusion import DiffusionSchedulerSpec, UNet2DGeometry
-from megarl.flow import (
+from megarl_recipes.flow import (
     VALID_STATE_POLICIES,
     VALID_TARGET_MODES,
     DeterministicRolloutCollector,

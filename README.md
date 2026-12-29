@@ -34,9 +34,9 @@
 
 ## About
 
-**megaRL** is the Layer 1 RL post-training orchestration runtime (`OrchestrationRuntime`) of the TensorPlay Mega ecosystem. It runs asynchronous RL loops with token-level policy versioning, staleness-bounded admission, an out-of-band data plane, and a unified binary weight-delta stream — while delegating shared control-plane infrastructure to Plane 0.5 [`megaControlPlane`](https://github.com/ohtensorplay/megacontrolplane), training execution to [`megaTrain`](https://github.com/ohtensorplay/megatrain), and domain/paper workflows (all 10 dLLM algorithms, CUA/Embodied/Locomotion environments) to Layer 3 [`megaRecipe`](https://github.com/ohtensorplay/megarecipe).
+**megaRL** is the Layer 1 RL post-training orchestration runtime (`OrchestrationRuntime`) of the TensorPlay Mega ecosystem. It runs asynchronous RL loops with token-level policy versioning, staleness-bounded admission, an out-of-band data plane, and a unified binary weight-delta stream — while sharing the Rust control plane in [`MegaInfer`](https://github.com/ohtensorplay/megainfer) (`rust/control-plane/`), delegating generic training execution to [`megaTrain`](https://github.com/ohtensorplay/megatrain), and isolating optional domain/paper workflows (all 10 dLLM algorithms, continuous flow RL, CUA/Embodied/Locomotion environments) in the optional `recipes/` package (`megarl-recipes`).
 
-The architecture enforces one clean boundary: **shared Rust control plane (`megaControlPlane`), lean Python orchestration (`megaRL`), unified training step (`megaTrain.StepExecutor`), and Layer 0 TensorPlay substrate.**
+The architecture enforces one clean boundary: **shared Rust control plane (`megaInfer/rust/control-plane/`), lean Python orchestration (`megaRL`), unified training step (`megaTrain.StepExecutor`), and Layer 0 TensorPlay substrate.**
 
 > Requirements: Linux · Python ≥ 3.12 · stable Rust toolchain. Real rollout/training requires an accelerator (CUDA, ROCm, MetaX, NPU, MUSA, MLU, GCU); the unit test suite runs on CPU. Zero third-party ML framework dependencies.
 
@@ -47,18 +47,18 @@ The architecture enforces one clean boundary: **shared Rust control plane (`mega
 | Layer | Repository | Responsibility |
 | --- | --- | --- |
 | **Layer 0** | [TensorPlay](https://github.com/bluemoon-o2/TensorPlay) | Core runtime, `tensorplay.ops.mega` (13 ops incl. `pinned_host_alloc`), `tp.accelerator.Graph()`, `SlabPagedCache`/VMM, Stax compiler, in-process `tensorplay.serve.GraphRuntime` |
-| **Plane 0.5** | [megaControlPlane](https://github.com/ohtensorplay/megacontrolplane) + [tensorplay-observability](https://github.com/ohtensorplay/tensorplay-observability) | Shared Rust gateway, auth, routing, admission, leases, MGLM/MGRL framing + cross-language telemetry & `tp_observability.search` evidence ledger |
-| **Layer 1 (`OrchestrationRuntime`)** | **megaRL** (this repo) | Async/sync RL controllers, token-level versioning, `WeightDeltaStream` (`MGWS` v1), `UnifiedRuntimeLifecycle`, RL policy losses, reward routing, agentic `TokenSessionTree` & Co-Fork |
+| **Plane 0.5** | `MegaInfer/rust/control-plane/` + [tensorplay-observability](https://github.com/ohtensorplay/tensorplay-observability) | Shared Rust gateway, auth, routing, admission, leases, MGLM/MGRL framing + cross-language telemetry & `tp_observability.search` evidence ledger |
+| **Layer 1 (`OrchestrationRuntime`)** | **megaRL** (this repo: `src/megarl/`) | Async/sync RL controllers, token-level versioning, `WeightDeltaStream` (`MGWS` v1), `UnifiedRuntimeLifecycle`, RL policy losses, reward routing, agentic `TokenSessionTree` & Co-Fork |
 | **Layer 1 (`TrainRuntime` / `TokenRuntime`)** | [megaTrain](https://github.com/ohtensorplay/megatrain) · [MegaInfer](https://github.com/ohtensorplay/megainfer) | Canonical `StepExecutor`, `ParallelPlan`, DCP checkpoints, alignment losses; continuous-batching KV rollout engine |
-| **Layer 2** | [megaModel](https://github.com/ohtensorplay/megamodel) | Pure stdlib specs (`mega_spec`) + modular `nn.Module` library (`mega_models`) |
-| **Layer 3** | [megaRecipe](https://github.com/ohtensorplay/megarecipe) | All 10 dLLM RL algorithms (`mega_recipes.dllm`) and CUA/Embodied/Locomotion RL environments (`mega_recipes.rl_envs`) |
+| **Layer 2 (`mega-model`)** | `megaTrain/packages/mega-model/` | Isolated pure-stdlib specs (`mega_spec`) + modular `nn.Module` library (`mega_models`), zero runtime dependencies |
+| **Layer 3 (`recipes/`)** | `megaRL/recipes/` (`megarl-recipes`) · `MegaInfer/recipes/` (`megainfer-recipes`) | Optional domain & paper packages: all 10 dLLM RL algorithms (`megarl_recipes.dllm`), continuous flow RL (`megarl_recipes.flow`), and CUA/Embodied/Locomotion RL environments (`megarl_recipes.rl_envs`) — never imported by core `src/megarl/` |
 
 ---
 
 ## Key Features
 
 - **Unified Training Execution (`megaTrain.StepExecutor`)** — `TensorPlayTrainer` delegates AMP/autocast, microbatch `no_sync` accumulation, `GradScaler`, gradient clipping, EMA, DPO (`megatrain.alignment`), and varlen token-budget packing (`megatrain.batch`) directly to `megaTrain`, keeping only RL policy losses, staleness masking, adaptive KL, and critic checkpoint artifacts inside `megaRL`.
-- **Shared Plane 0.5 Rust Control Plane (`megaControlPlane`)** — `rust/crates/{control,registry,transport,protocol,gateway,reward-service}` delegate framing, admission (`StalenessBudget`, `TokenBucketRateLimiter`, `AsyncPacer`, `TokenSlotSemaphore`, `VersionLedger`), monotonic `ModelRegistry`, `LeaseTable`/RDMA shards, constant-time SHA-256 Bearer `AuthState`, Prometheus rendering, and optional `/v1/vision/infer` + `/v1/graph/*` routes directly to `megaControlPlane`.
+- **Shared Rust Control Plane (`megaInfer/rust/control-plane/`)** — `rust/crates/{control,registry,transport,protocol,gateway,reward-service}` delegate framing, admission (`StalenessBudget`, `TokenBucketRateLimiter`, `AsyncPacer`, `TokenSlotSemaphore`, `VersionLedger`), monotonic `ModelRegistry`, `LeaseTable`/RDMA shards, constant-time SHA-256 Bearer `AuthState`, Prometheus rendering, and optional `/v1/vision/infer` + `/v1/graph/*` routes directly to the shared `mega-cp-*` crates in `megaInfer/rust/control-plane/`.
 - **One Canonical Weight Sync Protocol (`WeightDeltaStream`, `MGWS` v1)** — `src/megarl/weight_stream.py` unifies full/partial tensor snapshots (`tensor`), sparse byte-range diffs (`delta`), quantized FP8/NVFP4 stacked-expert deltas (`quant_delta`), and zero-copy CUDA-IPC/NCCL/RDMA descriptors (`gpu_handle`) into one versioned, SHA-256-verified binary wire format.
 - **Unified Runtime Lifecycle (`UnifiedRuntimeLifecycle`)** — coordinates epoch-guarded `pause`/`drain`/`sleep`/`wake` across both `TokenRuntime` (`MegaInfer`) and `GraphRuntime` (`tensorplay.serve`) so colocated multimodal RL frees and restores device memory atomically.
 - **Zero-Dependency Pinned Host Memory (`tensorplay.ops.mega.pinned_host_alloc`)** — `src/megarl/hostmem.py` recycles pinned host staging buffers natively through TensorPlay Layer 0 with zero external framework imports.
@@ -66,7 +66,7 @@ The architecture enforces one clean boundary: **shared Rust control plane (`mega
 - **RL Policy Losses & Importance Correction** — GRPO, BNPO, Dr.GRPO, DAPO, GSPO, PPO (GAE + value clip), CISPO, SAPO, LUSPO, VESPO, reverse-KL/OPD (`policy_loss`), selectable k1/k2/k3/low-var KL estimators, train/inference logprob IS correction (`corrections.py`), and DPO via `megatrain.alignment`.
 - **Agentic RL & Open Environment Protocols** — `TokenSessionTree`, `AgentLoop`, `CoForkCoordinator`, `TokenSessionProxy` (Token-First / OpenAI / Anthropic), `ACPClient`, plus decoupled `OpenEnvBackend`, `MCPEnvBackend`, and `E2BSandboxBackend` (E2B / AgentENV).
 - **Unified Observability & Offline Evidence Search** — `src/megarl/observability.py` and `src/megarl/search.py` delegate directly to Plane 0.5 `tensorplay-observability` (`tp_observability.search.EvidenceSearch`, `seal_evidence_lock`, `load_locked_entry`) plus Prometheus `/metrics` and Grafana assets.
-- **Decoupled Domain Recipes (`megaRecipe`)** — all 10 dLLM RL algorithms (`agrpo`, `continuous`, `dopsd`, `gdsd`, `justgrpo`, `process`, `purl`, `remarl`, `t3d`, `tips`) and domain RL environments (`cua_env`, `embodied_env`, `locomotion`) live in Layer 3 [`megaRecipe`](https://github.com/ohtensorplay/megarecipe) (`mega_recipes.dllm`, `mega_recipes.rl_envs`).
+- **Isolated Optional Recipes (`recipes/` → `megarl-recipes`)** — all 10 dLLM RL algorithms (`agrpo`, `continuous`, `dopsd`, `gdsd`, `justgrpo`, `process`, `purl`, `remarl`, `t3d`, `tips`), continuous flow RL (`megarl_recipes.flow`), and domain RL environments (`cua_env`, `embodied_env`, `locomotion`) live in the optional [`recipes/`](recipes/README.md) package (`megarl_recipes.{dllm,flow,rl_envs}`), strictly isolated from core `src/megarl/`.
 
 ---
 
@@ -97,6 +97,7 @@ Optional extras:
 
 ```bash
 python -m pip install -e ".[rollout]"     # embedded MegaInfer rollout
+python -m pip install -e "./recipes"      # optional dLLM / flow / RL env recipes
 python -m pip install -e ".[env]"         # OpenEnv + MCP + E2B/AgentENV
 python -m pip install -e ".[otel]"        # OTLP metrics & traces
 ```
@@ -143,10 +144,11 @@ results = asyncio.run(controller.run([Prompt(1, [128000, 872])], steps=100))
 | `src/megarl/trainer.py`, `dpo.py`, `losses/` | `TensorPlayTrainer` (reusing `megaTrain.StepExecutor`), policy losses, DPO delegation |
 | `src/megarl/weight_stream.py`, `weights.py`, `quant.py`, `gpu_sync.py`, `rdma.py`, `moe.py` | Canonical `WeightDeltaStream` (`MGWS` v1), sparse/quantized deltas, CUDA-IPC/NCCL/RDMA |
 | `src/megarl/lifecycle.py`, `hostmem.py`, `dataplane.py` | `UnifiedRuntimeLifecycle` (`TokenRuntime` + `GraphRuntime`), Layer 0 `pinned_host_alloc` pool, SHM data plane |
-| `src/megarl/rollout.py`, `trt_rollout.py`, `gateway.py`, `worker.py` | MegaInfer / TensorRT rollout adapters and `megaControlPlane`-backed Rust gateway client |
+| `src/megarl/rollout.py`, `trt_rollout.py`, `gateway.py`, `worker.py` | MegaInfer / TensorRT rollout adapters and shared Rust control-plane gateway client |
 | `src/megarl/agent.py`, `session.py`, `bridge.py`, `env.py`, `tools.py` | `TokenSessionTree`, `AgentLoop`, `CoForkCoordinator`, `TokenSessionProxy`, `ACPClient`, OpenEnv/MCP/E2B |
 | `src/megarl/reward.py`, `observability.py`, `search.py` | Reward pool, RL telemetry, and `tp_observability.search` delegation |
-| `rust/crates/` | Thin RL crates (`protocol`, `control`, `registry`, `transport`, `gateway`, `reward`, `reward-service`, `optimizer`, `agent`) wired to `megaControlPlane` |
+| `recipes/` (`megarl-recipes`) | Optional isolated package: `megarl_recipes.{dllm,flow,rl_envs}` + 17 test suites (never imported by `src/megarl/`) |
+| `rust/crates/` | Thin RL crates (`protocol`, `control`, `registry`, `transport`, `gateway`, `reward`, `reward-service`, `optimizer`, `agent`) wired to `megaInfer/rust/control-plane` |
 | `devdocs/` | Engineering architecture & subsystem design docs |
 
 ---
@@ -157,7 +159,7 @@ results = asyncio.run(controller.run([Prompt(1, [128000, 872])], steps=100))
 - [Observability: metrics, OTLP, logs and trackers](devdocs/observability.md)
 - [Environment & sandbox backends](devdocs/env-backends.md)
 - [Contributing](CONTRIBUTING.md) · [Code of Conduct](CODE_OF_CONDUCT.md) · [Security](SECURITY.md) · [Changelog](CHANGELOG.md)
-- [TensorPlay](https://github.com/bluemoon-o2/TensorPlay) · [megaControlPlane](https://github.com/ohtensorplay/megacontrolplane) · [tensorplay-observability](https://github.com/ohtensorplay/tensorplay-observability) · [MegaInfer](https://github.com/ohtensorplay/megainfer) · [megaTrain](https://github.com/ohtensorplay/megatrain) · [megaModel](https://github.com/ohtensorplay/megamodel) · [megaRecipe](https://github.com/ohtensorplay/megarecipe)
+- [TensorPlay](https://github.com/bluemoon-o2/TensorPlay) · [tensorplay-observability](https://github.com/ohtensorplay/tensorplay-observability) · [MegaInfer](https://github.com/ohtensorplay/megainfer) · [megaTrain](https://github.com/ohtensorplay/megatrain) · [megaRL](https://github.com/ohtensorplay/megarl)
 
 ## License
 

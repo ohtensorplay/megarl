@@ -131,11 +131,11 @@ def _run_three_mega_closed_loop(tmp_path: Path, *, device: str, dtype_name: str)
 
     # 1. Prove megaTrain shares mega_spec SSOT with zero megainfer/serving imports.
     ws_root = Path(__file__).resolve().parents[2]
-    megamodel_root = ws_root / "megaModel"
     megatrain_root = next(
         (p for p in (ws_root / "megaTrain", ws_root / "megatrain") if p.is_dir()),
         ws_root / "megaTrain",
     )
+    megamodel_root = megatrain_root / "packages" / "mega-model"
     env = dict(os.environ)
     env["PYTHONPATH"] = os.pathsep.join(
         (

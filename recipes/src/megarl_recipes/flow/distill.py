@@ -1,6 +1,6 @@
 # Copyright 2026 TensorPlay Authors
 # SPDX-License-Identifier: Apache-2.0
-"""Deterministic rollout collection & on-policy diffusion distillation for ``megarl.flow``.
+"""Deterministic rollout collection & on-policy diffusion distillation for ``megarl_recipes.flow``.
 
 Complements stochastic Flow-GRPO / DiffNFT with exposure-bias mitigation and
 on-policy trajectory distillation over deterministic DDIM / Flow-Matching ODE

@@ -2,9 +2,11 @@
 # SPDX-License-Identifier: Apache-2.0
 """megaRL: lean RL orchestration runtime for the TensorPlay Mega ecosystem.
 
-Domain-specific recipes (dLLM 10 papers, CUA/Embodied/Locomotion RL harnesses)
-live in ``mega_recipes.{dllm,rl_envs}`` so ``megarl`` stays focused on async
-control, staleness admission, rollout/weight coordination, and policy updates.
+Domain-specific recipes (dLLM 10 papers, continuous flow RL, CUA/Embodied/
+Locomotion RL harnesses) live in the optional ``megarl-recipes`` package
+(``megarl_recipes.{dllm,flow,rl_envs}`` under ``recipes/``) so core ``megarl``
+stays focused on async control, staleness admission, rollout/weight
+coordination, and policy updates.
 """
 
 from .agent import (
@@ -59,11 +61,6 @@ from .env import (
     make_sandbox_python_tool,
     truncate_observation,
 )
-from .flow import (
-    ActionFlowGenerator,
-    ContextProvider,
-    make_action_flow_step_fn,
-)
 from .gpu_sync import (
     CudaIpcHandle,
     CudaIpcPayload,
@@ -115,7 +112,6 @@ from .weight_stream import (
 __all__ = [
     "ACPClient",
     "ACPPromptResult",
-    "ActionFlowGenerator",
     "AgentConfig",
     "AgentLoop",
     "AgentMediaAttachment",
@@ -126,7 +122,6 @@ __all__ = [
     "CoForkBranch",
     "CoForkCheckpoint",
     "CoForkCoordinator",
-    "ContextProvider",
     "CudaIpcHandle",
     "CudaIpcPayload",
     "CudaIpcWeightSync",
@@ -188,7 +183,6 @@ __all__ = [
     "exec_and_wait",
     "export_cuda_ipc_handles",
     "kind_ids",
-    "make_action_flow_step_fn",
     "make_sandbox_python_tool",
     "open_cuda_ipc_tensors",
     "pack_balanced",

@@ -1,6 +1,6 @@
 # Copyright 2026 TensorPlay Authors
 # SPDX-License-Identifier: Apache-2.0
-"""Embodied Action-Flow adapters for ``megarl.flow`` (Flow-GRPO & DiffNFT).
+"""Embodied Action-Flow adapters for ``megarl_recipes.flow`` (Flow-GRPO & DiffNFT).
 
 Connects ``mega_models.embodied.ActionFlowExpert`` (and
 ``UniversalVLAModel.action_expert``) directly to ``FlowTrajectoryRollout`` and
@@ -16,8 +16,8 @@ from typing import Any
 
 import tensorplay as tp
 
-from mega_recipes.dllm.algorithms.continuous.config import FlowConfig
-from mega_recipes.dllm.algorithms.continuous.types import (
+from megarl_recipes.dllm.algorithms.continuous.config import FlowConfig
+from megarl_recipes.dllm.algorithms.continuous.types import (
     FlowStep,
     FlowTrajectoryRecord,
     FlowTrajectoryResult,
