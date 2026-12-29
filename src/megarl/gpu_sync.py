@@ -338,7 +338,7 @@ def broadcast_named_tensors(
     """
     import tensorplay.distributed as dist
 
-    if not dist.is_available() or not dist.is_initialized():
+    if not hasattr(dist, "is_initialized") or not dist.is_initialized():
         raise RuntimeError(
             "broadcast_named_tensors requires an initialized tensorplay.distributed group"
         )
