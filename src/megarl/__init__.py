@@ -70,6 +70,15 @@ from .gpu_sync import (
     export_cuda_ipc_handles,
     open_cuda_ipc_tensors,
 )
+from .rdma import (
+    MooncakeNixlTransferProvider,
+    NcclWeightBroadcastProvider,
+    ShmIpcTransferProvider,
+    TcpWeightTransferProvider,
+    WeightTransferProvider,
+    WeightTransferStats,
+    WeightTransferSync,
+)
 from .lifecycle import EngineLifecycle, UnifiedRuntimeLifecycle
 from .losses import (
     LOSS_REGISTRY,
@@ -139,7 +148,9 @@ __all__ = [
     "MAGIC",
     "MCPEnvBackend",
     "MediaObservation",
+    "MooncakeNixlTransferProvider",
     "MultimodalTrajectory",
+    "NcclWeightBroadcastProvider",
     "NcclWeightSync",
     "OpenEnvBackend",
     "PROTOCOL_VERSION",
@@ -153,8 +164,10 @@ __all__ = [
     "SandboxExecutor",
     "SandboxResult",
     "SandboxTerminatedError",
+    "ShmIpcTransferProvider",
     "StalenessBudget",
     "StatefulSandbox",
+    "TcpWeightTransferProvider",
     "TensorDescriptor",
     "TokenNode",
     "TokenSessionProxy",
@@ -171,6 +184,9 @@ __all__ = [
     "WeightStreamError",
     "WeightStreamFrame",
     "WeightStreamKind",
+    "WeightTransferProvider",
+    "WeightTransferStats",
+    "WeightTransferSync",
     "WeightUpdate",
     "benchmark_sync_candidate",
     "broadcast_named_tensors",
