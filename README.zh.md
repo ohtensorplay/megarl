@@ -78,8 +78,6 @@
   </picture>
 </p>
 
-完整工程架构说明见 [`devdocs/architecture.md`](devdocs/architecture.md)。
-
 ---
 
 ## 快速开始
@@ -114,11 +112,10 @@ cargo test --manifest-path rust/Cargo.toml --workspace --exclude megarl-rs -j 4
 | `src/megarl/reward.py`、`observability.py`、`search.py` | 奖励池、RL 遥测与 `tp_observability.search` 离线搜索委托 |
 | `recipes/`（`megarl-recipes`） | 可选独立子包：`megarl_recipes.{dllm,flow,rl_envs}` 及 17 个测试套件（核心 `src/megarl/` 零依赖） |
 | `rust/crates/` | 依赖 `megaInfer/rust/control-plane/` 的精简 Rust 控制面子 crate |
-| `devdocs/` | 工程架构与子系统设计文档 |
 
-## 文档与生态链接
+## 生态链接
 
-- [架构基线](devdocs/architecture.md) · [可观测性](devdocs/observability.md) · [环境与沙箱后端](devdocs/env-backends.md)
+- [参与贡献](CONTRIBUTING.md) · [行为准则](CODE_OF_CONDUCT.md) · [安全策略](SECURITY.md) · [更新日志](CHANGELOG.md)
 - [TensorPlay](https://github.com/bluemoon-o2/TensorPlay) · [tensorplay-observability](https://github.com/ohtensorplay/tensorplay-observability) · [MegaInfer](https://github.com/ohtensorplay/megainfer) · [megaTrain](https://github.com/ohtensorplay/megatrain) · [megaRL](https://github.com/ohtensorplay/megarl)
 
 ## 许可

@@ -80,8 +80,6 @@ The architecture enforces one clean boundary: **shared Rust control plane (`mega
   </picture>
 </p>
 
-See [`devdocs/architecture.md`](devdocs/architecture.md) for the complete engineering design baseline.
-
 ---
 
 ## Quick Start
@@ -149,15 +147,11 @@ results = asyncio.run(controller.run([Prompt(1, [128000, 872])], steps=100))
 | `src/megarl/reward.py`, `observability.py`, `search.py` | Reward pool, RL telemetry, and `tp_observability.search` delegation |
 | `recipes/` (`megarl-recipes`) | Optional isolated package: `megarl_recipes.{dllm,flow,rl_envs}` + 17 test suites (never imported by `src/megarl/`) |
 | `rust/crates/` | Thin RL crates (`protocol`, `control`, `registry`, `transport`, `gateway`, `reward`, `reward-service`, `optimizer`, `agent`) wired to `megaInfer/rust/control-plane` |
-| `devdocs/` | Engineering architecture & subsystem design docs |
 
 ---
 
 ## Documentation
 
-- [Architecture baseline](devdocs/architecture.md)
-- [Observability: metrics, OTLP, logs and trackers](devdocs/observability.md)
-- [Environment & sandbox backends](devdocs/env-backends.md)
 - [Contributing](CONTRIBUTING.md) · [Code of Conduct](CODE_OF_CONDUCT.md) · [Security](SECURITY.md) · [Changelog](CHANGELOG.md)
 - [TensorPlay](https://github.com/bluemoon-o2/TensorPlay) · [tensorplay-observability](https://github.com/ohtensorplay/tensorplay-observability) · [MegaInfer](https://github.com/ohtensorplay/megainfer) · [megaTrain](https://github.com/ohtensorplay/megatrain) · [megaRL](https://github.com/ohtensorplay/megarl)
 

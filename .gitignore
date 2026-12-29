@@ -19,5 +19,9 @@ refs/
 rust/target/
 *.so
 
-# Internal design / engineering notes (not for publication)
+# Internal design / engineering notes & agent rules (not for publication)
+devdoc/
 devdocs/
+**/devdoc/
+docs/design/
+AGENTS.md
