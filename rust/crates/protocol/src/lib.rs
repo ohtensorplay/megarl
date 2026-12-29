@@ -2,7 +2,7 @@
 //!
 //! Design rule (see devdocs/architecture.md): a frame carries metadata and
 //! out-of-band handles only. Tensor payloads never pass through the controller.
-//! The Rust structs here are authoritative; `src/megarl/contracts.py` mirrors
+//! The Rust structs here are authoritative; `src/megarl/contracts.py` matches
 //! them and `validate_payload` catches drift.
 
 use serde::de::DeserializeOwned;
@@ -10,9 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::fmt;
 
-pub const MAGIC: [u8; 4] = *b"MGRL";
-pub const VERSION: u16 = 1;
-const HEADER_LEN: usize = 12;
+pub use mega_cp_protocol::mgrl::{HEADER_LEN, MAGIC, VERSION};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -456,8 +454,7 @@ pub struct HealthCheck {
 
 /// Colocate lifecycle action. `Pause` fences new generation, drains in-flight
 /// work and optionally releases GPU memory; `Resume` restores memory and
-/// continues generation. Mirrors AReaL's pause/pause_generation/offload and
-/// onload/continue_generation sequence.
+/// continues generation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum LifecycleAction {
@@ -599,39 +596,32 @@ impl From<serde_json::Error> for ProtocolError {
     }
 }
 
+impl From<mega_cp_protocol::mgrl::MgrlFrameError> for ProtocolError {
+    fn from(e: mega_cp_protocol::mgrl::MgrlFrameError) -> Self {
+        match e {
+            mega_cp_protocol::mgrl::MgrlFrameError::TooShort { len } => {
+                ProtocolError::TooShort { len }
+            }
+            mega_cp_protocol::mgrl::MgrlFrameError::BadMagic => ProtocolError::BadMagic,
+            mega_cp_protocol::mgrl::MgrlFrameError::UnsupportedVersion(v) => {
+                ProtocolError::UnsupportedVersion(v)
+            }
+            mega_cp_protocol::mgrl::MgrlFrameError::LengthMismatch { declared, actual } => {
+                ProtocolError::LengthMismatch { declared, actual }
+            }
+            mega_cp_protocol::mgrl::MgrlFrameError::Json(err) => ProtocolError::Json(err),
+        }
+    }
+}
+
 /// Frame = MAGIC[4] | VERSION u16 LE | KIND u8 | FLAGS u8 | LEN u32 LE | JSON.
 pub fn encode<T: Serialize>(kind: Kind, value: &T) -> Result<Vec<u8>, ProtocolError> {
-    let payload = serde_json::to_vec(value)?;
-    let mut out = Vec::with_capacity(HEADER_LEN + payload.len());
-    out.extend_from_slice(&MAGIC);
-    out.extend_from_slice(&VERSION.to_le_bytes());
-    out.push(kind as u8);
-    out.push(0);
-    out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-    out.extend_from_slice(&payload);
-    Ok(out)
+    mega_cp_protocol::mgrl::encode_frame(kind as u8, value).map_err(Into::into)
 }
 
 pub fn decode(frame: &[u8]) -> Result<(Kind, Value), ProtocolError> {
-    if frame.len() < HEADER_LEN {
-        return Err(ProtocolError::TooShort { len: frame.len() });
-    }
-    if frame[0..4] != MAGIC {
-        return Err(ProtocolError::BadMagic);
-    }
-    let version = u16::from_le_bytes([frame[4], frame[5]]);
-    if version != VERSION {
-        return Err(ProtocolError::UnsupportedVersion(version));
-    }
-    let kind = Kind::from_u8(frame[6]).ok_or(ProtocolError::UnknownKind(frame[6]))?;
-    let declared = u32::from_le_bytes([frame[8], frame[9], frame[10], frame[11]]) as usize;
-    let payload = &frame[HEADER_LEN..];
-    if payload.len() != declared {
-        return Err(ProtocolError::LengthMismatch {
-            declared,
-            actual: payload.len(),
-        });
-    }
+    let (header, payload) = mega_cp_protocol::mgrl::decode_header(frame)?;
+    let kind = Kind::from_u8(header.kind).ok_or(ProtocolError::UnknownKind(header.kind))?;
     Ok((kind, serde_json::from_slice(payload)?))
 }
 

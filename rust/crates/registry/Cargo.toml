@@ -6,4 +6,5 @@ license = "Apache-2.0"
 description = "Model-version registry and publish/commit/abort state machine for the megaRL control plane"
 
 [dependencies]
+mega-cp-router = { workspace = true }
 serde_json = "1"

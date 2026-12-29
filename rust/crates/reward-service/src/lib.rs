@@ -5,10 +5,11 @@
 //! inside megaRL.
 
 use axum::extract::State;
-use axum::http::{header, HeaderMap, StatusCode};
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use mega_cp_gateway::AuthState;
 use megarl_reward::verify_batch_json;
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -53,14 +54,7 @@ impl RewardState {
     }
 
     fn authorized(&self, headers: &HeaderMap) -> bool {
-        match &self.token {
-            None => true,
-            Some(expected) => headers
-                .get(header::AUTHORIZATION)
-                .and_then(|v| v.to_str().ok())
-                .map(|v| v.strip_prefix("Bearer ").unwrap_or(v) == expected)
-                .unwrap_or(false),
-        }
+        AuthState::from_optional_token(self.token.as_deref()).verify_headers_lenient(headers)
     }
 }
 
@@ -150,6 +144,7 @@ pub fn router(state: RewardState) -> Router {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::http::header;
 
     async fn body(response: Response) -> Value {
         let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)

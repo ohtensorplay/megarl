@@ -10,6 +10,8 @@ use axum::extract::{Path, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::{routing::{get, post}, Json, Router};
+use mega_cp_gateway::{graph_routes, prometheus_response, AuthState, GraphRuntimeBackend, HttpGraphBackend};
+use mega_cp_protocol::mgrl::{read_length_prefixed, write_length_prefixed};
 use megarl_control::TokenBucketRateLimiter;
 use megarl_protocol::{
     decode, encode, validate_payload, Kind, LifecycleAction, LifecycleAck, LifecycleCommand,
@@ -21,8 +23,6 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
-use tensorplay_observability::render_prometheus_metrics;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::timeout;
 
@@ -516,14 +516,7 @@ impl AppState {
     }
 
     fn authorized(&self, headers: &HeaderMap) -> bool {
-        match &self.auth_token {
-            None => true,
-            Some(expected) => headers
-                .get(header::AUTHORIZATION)
-                .and_then(|v| v.to_str().ok())
-                .map(|v| v.strip_prefix("Bearer ").unwrap_or(v) == expected)
-                .unwrap_or(false),
-        }
+        AuthState::from_optional_token(self.auth_token.as_deref()).verify_headers_lenient(headers)
     }
 }
 
@@ -543,35 +536,15 @@ async fn forward(
         let mut stream = TcpStream::connect(worker_addr)
             .await
             .map_err(|e| format!("worker connect failed: {e}"))?;
-        let len = frame.len() as u32;
-        stream
-            .write_all(&len.to_be_bytes())
-            .await
-            .map_err(|e| format!("worker write failed: {e}"))?;
-        stream
-            .write_all(&frame)
+        write_length_prefixed(&mut stream, &frame)
             .await
             .map_err(|e| format!("worker write failed: {e}"))?;
 
         let mut replies = Vec::new();
-        loop {
-            let mut buf = [0u8; 4];
-            stream
-                .read_exact(&mut buf)
-                .await
-                .map_err(|e| format!("worker read failed: {e}"))?;
-            let size = u32::from_be_bytes(buf) as usize;
-            if size == 0 {
-                break;
-            }
-            if size > max_frame {
-                return Err(format!("worker frame too large: {size} > {max_frame}"));
-            }
-            let mut payload = vec![0u8; size];
-            stream
-                .read_exact(&mut payload)
-                .await
-                .map_err(|e| format!("worker read failed: {e}"))?;
+        while let Some(payload) = read_length_prefixed(&mut stream, max_frame)
+            .await
+            .map_err(|e| format!("worker {e}"))?
+        {
             replies.push(payload);
         }
         Ok(replies)
@@ -598,32 +571,13 @@ async fn probe_worker(
             &json!({"probe": nonce, "ok": true}),
         )
         .map_err(|e| format!("encode failed: {e}"))?;
-        stream
-            .write_all(&(frame.len() as u32).to_be_bytes())
-            .await
-            .map_err(|e| format!("write failed: {e}"))?;
-        stream
-            .write_all(&frame)
+        write_length_prefixed(&mut stream, &frame)
             .await
             .map_err(|e| format!("write failed: {e}"))?;
 
-        let mut buf = [0u8; 4];
-        stream
-            .read_exact(&mut buf)
-            .await
-            .map_err(|e| format!("read failed: {e}"))?;
-        let size = u32::from_be_bytes(buf) as usize;
-        if size == 0 {
+        let Some(payload) = read_length_prefixed(&mut stream, max_frame).await? else {
             return Err("worker closed without a health reply".into());
-        }
-        if size > max_frame {
-            return Err(format!("health frame too large: {size}"));
-        }
-        let mut payload = vec![0u8; size];
-        stream
-            .read_exact(&mut payload)
-            .await
-            .map_err(|e| format!("read failed: {e}"))?;
+        };
         let (kind, value) = decode(&payload).map_err(|e| format!("health frame: {e}"))?;
         if kind != Kind::HealthCheck {
             return Err(format!("unexpected health reply kind: {}", kind.as_str()));
@@ -717,21 +671,10 @@ fn metrics_snapshot(state: &AppState) -> Value {
     })
 }
 
-/// GET /metrics — Prometheus text exposition 0.0.4. Scrapers (Prometheus,
-/// VictoriaMetrics, Grafana, ...) consume this directly; the renderer adds
-/// HELP/TYPE, native labels and real histograms.
+/// GET /metrics — Prometheus text exposition 0.0.4.
 pub async fn prometheus_metrics(State(state): State<AppState>) -> Response {
     let snapshot = metrics_snapshot(&state).to_string();
-    // A `serde_json::Value` produced by `json!` always serializes, so a failure
-    // here would be a programming error rather than bad input.
-    let text = render_prometheus_metrics(&snapshot, "megarl")
-        .expect("metrics snapshot is valid JSON");
-    (
-        StatusCode::OK,
-        [(header::CONTENT_TYPE, "text/plain; version=0.0.4; charset=utf-8")],
-        text,
-    )
-        .into_response()
+    prometheus_response(&snapshot, "megarl")
 }
 
 pub async fn generate(
@@ -1476,6 +1419,16 @@ pub async fn abort_version(
 }
 
 pub fn router(state: AppState) -> Router {
+    let graph_backend = HttpGraphBackend::from_env().ok().flatten();
+    router_with_graph(state, graph_backend)
+}
+
+/// Build the rollout gateway router with an optional `GraphRuntimeBackend`
+/// mounted onto `/v1/vision/infer` and `/v1/graph/infer`.
+pub fn router_with_graph(
+    state: AppState,
+    graph_backend: Option<Arc<dyn GraphRuntimeBackend>>,
+) -> Router {
     Router::new()
         .route("/health", get(health))
         .route("/metrics", get(prometheus_metrics))
@@ -1492,6 +1445,7 @@ pub fn router(state: AppState) -> Router {
         .route("/models/{name}/versions/{version}/commit", post(commit_version))
         .route("/models/{name}/versions/{version}/abort", post(abort_version))
         .with_state(state)
+        .merge(graph_routes(graph_backend, None))
 }
 
 pub async fn serve(
@@ -1509,7 +1463,9 @@ mod tests {
     use super::*;
     use axum::body::Body;
     use axum::http::Request;
+    use mega_cp_observability::render_prometheus_metrics;
     use megarl_protocol::TrajectoryRecord;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tower::ServiceExt;
 
     async fn fake_worker() -> (String, tokio::task::JoinHandle<()>) {

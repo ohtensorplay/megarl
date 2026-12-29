@@ -12,6 +12,13 @@ members = [
 ]
 resolver = "2"
 
+[workspace.dependencies]
+mega-cp-protocol = { path = "../../megaControlPlane/crates/protocol" }
+mega-cp-observability = { path = "../../megaControlPlane/crates/observability" }
+mega-cp-radix = { path = "../../megaControlPlane/crates/radix" }
+mega-cp-router = { path = "../../megaControlPlane/crates/router" }
+mega-cp-gateway = { path = "../../megaControlPlane/crates/gateway" }
+
 [package]
 name = "megarl-rs"
 version = "0.1.0"

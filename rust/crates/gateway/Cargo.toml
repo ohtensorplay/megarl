@@ -9,10 +9,12 @@ description = "Rust rollout HTTP gateway; Python GPU workers stay behind a versi
 axum = "0.8"
 tokio = { version = "1", features = ["full"] }
 serde_json = "1"
+mega-cp-gateway = { workspace = true }
+mega-cp-observability = { workspace = true }
+mega-cp-protocol = { workspace = true }
 megarl-protocol = { path = "../protocol" }
 megarl-control = { path = "../control" }
 megarl-registry = { path = "../registry" }
-tensorplay-observability = { path = "../../../../tensorplay-observability/rust" }
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }

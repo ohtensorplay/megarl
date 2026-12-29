@@ -6,3 +6,4 @@ license = "Apache-2.0"
 description = "Lease bookkeeping for the out-of-band trajectory data plane"
 
 [dependencies]
+mega-cp-router = { workspace = true }

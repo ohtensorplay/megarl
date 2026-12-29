@@ -6,3 +6,4 @@ license = "Apache-2.0"
 description = "Version ledger and staleness admission for the megaRL controller"
 
 [dependencies]
+mega-cp-router = { workspace = true }
