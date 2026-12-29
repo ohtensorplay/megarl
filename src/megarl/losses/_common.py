@@ -34,10 +34,10 @@ def _build_routed_experts_tensor(
         m_row: list[int] = []
         for slot in row:
             if slot:
-                p_row.append(list(slot) + [0] * (top_k - len(slot)))
+                p_row.append(list(slot) + [-1] * (top_k - len(slot)))
                 m_row.append(1)
             else:
-                p_row.append([0] * top_k)
+                p_row.append([-1] * top_k)
                 m_row.append(0)
         padded.append(p_row)
         valid_mask.append(m_row)

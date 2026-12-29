@@ -282,6 +282,7 @@ def policy_loss(
     head_weight=None,
     head_bias=None,
     logit_scale: float = 1.0,
+    causal_shift: bool | None = None,
     **loss_options: Any,
 ) -> tuple[Any, dict[str, Any]]:
     """Compute ``(scalar loss, diagnostics dict of tensors)`` via the loss registry.
@@ -312,37 +313,53 @@ def policy_loss(
         em = extra_mask if extra_mask.dtype == mask.dtype else extra_mask.to(mask.dtype)
         mask = mask * em
 
+    use_causal_shift = bool(causal_shift) if causal_shift is not None else False
+    do_shift = use_causal_shift and logits.ndim >= 3 and int(logits.shape[1]) > 1
+    lp_logits = logits[:, :-1] if do_shift else logits
+    lp_ids = tensors.input_ids[:, 1:] if do_shift else tensors.input_ids
+    lp_mask = mask[:, 1:] if do_shift else mask
+
     log_softmax = None
     entropy_tokens = None
     if head_weight is not None:
         if entropy_coef:
             new_logprobs, entropy_tokens = token_logprobs_and_entropy_with_head(
-                logits,
-                tensors.input_ids,
+                lp_logits,
+                lp_ids,
                 head_weight,
-                mask=mask,
+                mask=lp_mask,
                 head_bias=head_bias,
                 logit_scale=logit_scale,
                 chunk_tokens=chunk_tokens,
             )
         else:
             new_logprobs = token_logprobs_with_head(
-                logits,
-                tensors.input_ids,
+                lp_logits,
+                lp_ids,
                 head_weight,
-                mask=mask,
+                mask=lp_mask,
                 head_bias=head_bias,
                 logit_scale=logit_scale,
                 chunk_tokens=chunk_tokens,
             )
     elif entropy_coef:
         new_logprobs, entropy_tokens = token_logprobs_and_entropy(
-            logits, tensors.input_ids, mask=mask, chunk_tokens=chunk_tokens
+            lp_logits, lp_ids, mask=lp_mask, chunk_tokens=chunk_tokens
         )
     else:
         new_logprobs = token_logprobs(
-            logits, tensors.input_ids, mask=mask, chunk_tokens=chunk_tokens
+            lp_logits, lp_ids, mask=lp_mask, chunk_tokens=chunk_tokens
         )
+
+    if do_shift:
+        pad0 = tp.zeros(
+            (int(new_logprobs.shape[0]), 1),
+            dtype=new_logprobs.dtype,
+            device=new_logprobs.device,
+        )
+        new_logprobs = tp.cat((pad0, new_logprobs), dim=1)
+        if entropy_tokens is not None:
+            entropy_tokens = tp.cat((pad0, entropy_tokens), dim=1)
 
     old = old_logprobs if old_logprobs is not None else tensors.old_logprobs
     if old.device != new_logprobs.device:

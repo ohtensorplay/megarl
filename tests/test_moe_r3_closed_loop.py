@@ -19,7 +19,26 @@ from mega_spec.geometry import CausalLMGeometry
 from megatrain.models import GenericCausalLMForTraining
 
 from megarl.batching import RLSample, collate
+from megarl.losses._common import _build_routed_experts_tensor
 from megarl.trainer import TensorPlayTrainer, TrainerConfig
+
+
+def test_build_routed_experts_tensor_pads_empty_slots_with_negative_sentinel() -> None:
+    routed = [
+        [[], [], [1, 3], [2]],
+        [[], [0, 2], [], [3, 1]],
+    ]
+    experts, mask = _build_routed_experts_tensor(routed, device="cpu")
+    assert experts is not None and mask is not None
+    assert tuple(experts.shape) == (2, 4, 2)
+    assert experts.tolist() == [
+        [[-1, -1], [-1, -1], [1, 3], [2, -1]],
+        [[-1, -1], [0, 2], [-1, -1], [3, 1]],
+    ]
+    assert mask.tolist() == [
+        [0.0, 0.0, 1.0, 1.0],
+        [0.0, 1.0, 0.0, 1.0],
+    ]
 
 
 def _devices() -> list[str]:
@@ -104,6 +123,8 @@ def test_real_moe_r3_routed_experts_and_tis_mis_closed_loop(
         for layer in policy.layers:
             layer.mlp.gate.weight.mul_(-1.0)
             layer.mlp.record_routing = True
+        policy(ids_t, record_routing=True)
+        natural_drifted = tp.cat(policy.get_recorded_routed_experts(), dim=-1)
 
     gate0_before = policy.layers[0].mlp.gate.weight.detach().clone()
     expert_before = [
@@ -124,12 +145,16 @@ def test_real_moe_r3_routed_experts_and_tis_mis_closed_loop(
     trainer = TensorPlayTrainer(policy, cfg)
     metrics = trainer.update(batch, advantages=[1.0, -1.0, 0.7, -0.7])
 
-    # 4. Verify exact R3 expert replay happened on response tokens despite flipped router!
+    # 4. Verify exact R3 expert replay happened on response tokens despite flipped router,
+    # while prompt tokens follow natural drifted top-k routing (never forced to expert 0).
     replayed_layers = policy.get_recorded_routed_experts()
     assert len(replayed_layers) == 2
     replayed_packed = tp.cat(replayed_layers, dim=-1)  # [4, 7, 4]
     assert bool(
         (replayed_packed[:, prompt_len:, :] == packed_experts[:, prompt_len:, :]).all().item()
+    )
+    assert bool(
+        (replayed_packed[:, :prompt_len, :] == natural_drifted[:, :prompt_len, :]).all().item()
     )
 
     # 5. Verify finite RL loss + real parameter updates on router & routed experts.

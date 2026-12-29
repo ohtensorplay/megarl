@@ -348,21 +348,33 @@ class TensorPlayTrainer(BaseTrainer):
         head_weight: Any | None = None,
         head_bias: Any | None = None,
         logit_scale: float = 1.0,
+        causal_shift: bool = True,
     ) -> Any:
         """Chunked float32 per-token log-probabilities from logits or ``(hidden, head)``."""
+        do_shift = causal_shift and logits.ndim >= 3 and int(logits.shape[1]) > 1
+        lp_logits = logits[:, :-1] if do_shift else logits
+        lp_ids = input_ids[:, 1:] if do_shift else input_ids
+        lp_mask = mask[:, 1:] if (do_shift and mask is not None) else mask
         if head_weight is not None:
-            return rl_token_logprobs_with_head(
-                logits,
-                input_ids,
+            out = rl_token_logprobs_with_head(
+                lp_logits,
+                lp_ids,
                 head_weight,
-                mask=mask,
+                mask=lp_mask,
                 head_bias=head_bias,
                 logit_scale=logit_scale,
                 chunk_tokens=chunk_tokens,
             )
-        return rl_token_logprobs(
-            logits, input_ids, mask=mask, chunk_tokens=chunk_tokens
-        )
+        else:
+            out = rl_token_logprobs(
+                lp_logits, lp_ids, mask=lp_mask, chunk_tokens=chunk_tokens
+            )
+        if do_shift:
+            pad0 = tp.zeros(
+                (int(out.shape[0]), 1), dtype=out.dtype, device=out.device
+            )
+            return tp.cat((pad0, out), dim=1)
+        return out
 
     def _keep_tokens(self, batch: RLBatch) -> int:
         """Accumulation weight unit for one (micro)batch.
@@ -430,6 +442,7 @@ class TensorPlayTrainer(BaseTrainer):
             head_weight=hw,
             head_bias=hb,
             logit_scale=ls,
+            causal_shift=self.config.loss_type not in ("diffu_grpo", "wd1"),
         )
 
     def _teacher_logprobs(self, tensors: TensorBatch) -> Any:
@@ -443,6 +456,7 @@ class TensorPlayTrainer(BaseTrainer):
             head_weight=hw,
             head_bias=hb,
             logit_scale=ls,
+            causal_shift=self.config.loss_type not in ("diffu_grpo", "wd1"),
         )
 
     def _value_preds(self, tensors: TensorBatch) -> Any:
@@ -653,6 +667,8 @@ class TensorPlayTrainer(BaseTrainer):
             kwargs["head_weight"] = hw
             kwargs["head_bias"] = hb
             kwargs["logit_scale"] = ls
+        if "causal_shift" not in kwargs:
+            kwargs["causal_shift"] = self.config.loss_type not in ("diffu_grpo", "wd1")
         return policy_loss(out, tensors, advantages, **kwargs)
 
     def _microbatch_rl_step(
