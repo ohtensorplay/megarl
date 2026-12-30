@@ -111,7 +111,22 @@ class TrainerConfig(CoreTrainerConfig):
     opd_kl_coef: float = 0.0
     """Orthogonal on-policy distillation: A -= coef * (student - teacher)."""
     opd_estimator: str = "k1"
-    """Estimator used by the OPD advantage reward (slime/SkyRL use k1)."""
+    """Estimator used by the OPD advantage reward (default: unbiased k1)."""
+    allow_precomputed_teacher_logprobs: bool = True
+    """Allow phase-separated OPD where `teacher_logprobs` are precomputed on the batch
+    instead of holding a live `teacher_model` in HBM simultaneously."""
+    opd_advantage_clip: float = 5.0
+    """Symmetric clamp `[-clip, +clip]` on per-token OPD advantage bonus (0 disables)."""
+    opd_topk_coef: float = 0.0
+    """Weight on O(1)-VRAM Dense Top-K Generalized Skew-JSD distillation loss (0 disables)."""
+    opd_jsd_beta: float = 0.5
+    """Skew-JSD beta in [0, 1]: 0.0=RKL, 0.1=Skew-RKL, 0.5=JSD, 0.9=Skew-FKL, 1.0=FKL."""
+    opd_temperature: float = 1.0
+    """Softmax temperature tau > 0 for Dense Top-K Skew-JSD distillation."""
+    opd_scale_by_temp_sq: bool = True
+    """Multiply Dense Top-K Skew-JSD loss by tau^2 (Hinton KD gradient scaling)."""
+    opd_topk_chunk_tokens: int = 128
+    """Active-token chunk size for O(1)-VRAM Top-K Skew-JSD forward/backward."""
     dpo_beta: float = 0.1
     dpo_loss_type: str = "sigmoid"
     """sigmoid (DPO/cDPO) | ipo."""
@@ -146,7 +161,7 @@ class TrainerConfig(CoreTrainerConfig):
 
 
 class AdaptiveKLController:
-    """OpenRLHF/verl-style clamped proportional controller, stateful across steps."""
+    """Clamped proportional KL controller, stateful across steps."""
 
     def __init__(self, coef: float, target: float, horizon: int) -> None:
         self.coef = coef
@@ -211,6 +226,16 @@ class TensorPlayTrainer(BaseTrainer):
             raise ValueError("log_ratio_clip must be > 0")
         if cfg.chunk_tokens < 1:
             raise ValueError("chunk_tokens must be >= 1")
+        if cfg.opd_advantage_clip < 0.0:
+            raise ValueError("opd_advantage_clip must be >= 0")
+        if cfg.opd_topk_coef < 0.0:
+            raise ValueError("opd_topk_coef must be >= 0")
+        if not (0.0 <= cfg.opd_jsd_beta <= 1.0):
+            raise ValueError("opd_jsd_beta must be in [0.0, 1.0]")
+        if cfg.opd_temperature <= 0.0:
+            raise ValueError("opd_temperature must be > 0")
+        if cfg.opd_topk_chunk_tokens < 1:
+            raise ValueError("opd_topk_chunk_tokens must be >= 1")
         if cfg.loss_type not in LOSS_REGISTRY:
             raise ValueError(f"unknown loss_type: {cfg.loss_type}")
         if cfg.importance_sampling_level not in ("token", "sequence"):
@@ -224,9 +249,17 @@ class TensorPlayTrainer(BaseTrainer):
                 raise ValueError(f"unknown {name}: {getattr(cfg, name)}")
         if cfg.dpo_loss_type not in DPO_LOSS_TYPES:
             raise ValueError(f"unknown dpo_loss_type: {cfg.dpo_loss_type}")
-        if cfg.loss_type in ("reverse_kl", "opd") and teacher_model is None:
+        if (
+            cfg.loss_type in ("reverse_kl", "opd")
+            and teacher_model is None
+            and not cfg.allow_precomputed_teacher_logprobs
+        ):
             raise ValueError(f"loss_type='{cfg.loss_type}' requires a teacher_model")
-        if cfg.opd_kl_coef > 0 and teacher_model is None:
+        if (
+            cfg.opd_kl_coef > 0
+            and teacher_model is None
+            and not cfg.allow_precomputed_teacher_logprobs
+        ):
             raise ValueError("opd_kl_coef > 0 requires a teacher_model")
         if cfg.loss_type == "ppo" and value_model is None:
             raise ValueError("loss_type='ppo' requires a value_model")
@@ -313,7 +346,7 @@ class TensorPlayTrainer(BaseTrainer):
 
     # -- megaTrain hooks ------------------------------------------------
     def _needs_auto_teacher(self) -> bool:
-        return (
+        return self.teacher_model is not None and (
             self.config.loss_type in ("reverse_kl", "opd")
             or self.config.opd_kl_coef > 0
         )
@@ -526,10 +559,25 @@ class TensorPlayTrainer(BaseTrainer):
         tensors = self.tensor_batch_cls(batch, device=device)
         aux: dict[str, Any] = {}
         teacher_full = None
-        if cfg.loss_type in ("reverse_kl", "opd") or cfg.opd_kl_coef > 0:
-            with tp.no_grad():
-                teacher_full = self._chunked_row_eval(
-                    batch, eval_spans, self._teacher_logprobs
+        all_zero_opd_weights = (
+            bool(batch.opd_weights)
+            and all(float(w) == 0.0 for w in batch.opd_weights)
+        )
+        need_teacher_for_loss = cfg.loss_type in ("reverse_kl", "opd")
+        need_teacher_for_bonus = cfg.opd_kl_coef > 0 and not all_zero_opd_weights
+        if need_teacher_for_loss or need_teacher_for_bonus:
+            if tensors.teacher_logprobs is not None:
+                teacher_full = tensors.teacher_logprobs
+            elif self.teacher_model is not None:
+                with tp.no_grad():
+                    teacher_full = self._chunked_row_eval(
+                        batch, eval_spans, self._teacher_logprobs
+                    )
+            elif need_teacher_for_loss and all_zero_opd_weights:
+                teacher_full = tp.zeros_like(tensors.old_logprobs)
+            else:
+                raise ValueError(
+                    "OPD / reverse_kl requires either teacher_model or precomputed batch.teacher_logprobs"
                 )
             aux["teacher_logprobs"] = teacher_full
         if (kl_coef or cfg.kl_coef) > 0 and self.ref_model is not None:
@@ -551,16 +599,44 @@ class TensorPlayTrainer(BaseTrainer):
 
         old_full = None
         opd_bonus = None
-        if cfg.opd_kl_coef > 0:
+        opd_weight_col = None
+        eff_opd_tok_w = None
+        if need_teacher_for_bonus and teacher_full is not None:
             old_full = tensors.old_logprobs
-            # OPD is orthogonal to the base estimator: A' = A - λ·KL(student||teacher).
+            # OPD is orthogonal to the base estimator:
+            # For k1: A' = A - coef * (old_lp - teacher_lp) = A + coef * (teacher_lp - old_lp).
             opd_bonus = -cfg.opd_kl_coef * approx_kl(
                 old_full, teacher_full, kl_type=cfg.opd_estimator
             )
+            if cfg.opd_advantage_clip > 0.0:
+                clip_v = float(cfg.opd_advantage_clip)
+                opd_bonus = tp.nan_to_num(
+                    opd_bonus, nan=0.0, posinf=clip_v, neginf=-clip_v
+                ).clamp(-clip_v, clip_v)
+            if tensors.opd_weights is not None:
+                opd_weight_col = tensors.opd_weights.unsqueeze(-1)
+                opd_bonus = opd_bonus * opd_weight_col
+            if tensors.token_opd_weights is not None:
+                eff_opd_tok_w = tensors.token_opd_weights
+                opd_bonus = opd_bonus * eff_opd_tok_w
+            if tensors.is_off_policy is not None:
+                opd_bonus = opd_bonus * (~tensors.is_off_policy).to(opd_bonus.dtype).unsqueeze(-1)
+            opd_bonus = opd_bonus * tensors.loss_mask
 
         fresh = (~((self.version - tensors.versions) > cfg.max_offpolicy_tokens)).to(
             tensors.loss_mask.dtype
         )
+        # Off-policy / teacher-guided rows are never dropped by on-policy version staleness.
+        if tensors.is_off_policy is not None:
+            fresh = tp.where(
+                tensors.is_off_policy.unsqueeze(-1),
+                tp.ones_like(fresh),
+                fresh,
+            )
+        if need_teacher_for_loss and tensors.opd_weights is not None:
+            fresh = fresh * tensors.opd_weights.unsqueeze(-1)
+        if need_teacher_for_loss and tensors.token_opd_weights is not None:
+            fresh = fresh * tensors.token_opd_weights
         aux["extra_mask"] = fresh
         metric_mask = tensors.loss_mask * fresh
 
@@ -604,7 +680,12 @@ class TensorPlayTrainer(BaseTrainer):
                 adv_full = adv_full.unsqueeze(-1) + opd_bonus
             aux["advantages"] = adv_full
         del tensors
-        return aux, self._fresh_token_count(batch), old_full, teacher_full, metric_mask
+        opd_metric_mask = (
+            metric_mask * opd_weight_col if opd_weight_col is not None else metric_mask
+        )
+        if eff_opd_tok_w is not None:
+            opd_metric_mask = opd_metric_mask * eff_opd_tok_w
+        return aux, self._fresh_token_count(batch), old_full, teacher_full, opd_metric_mask
 
     def _loss_kwargs(self, *, clip_ratio: float, kl_coef: float) -> dict[str, Any]:
         cfg = self.config
@@ -648,6 +729,11 @@ class TensorPlayTrainer(BaseTrainer):
             "distill_kl_type": cfg.distill_kl_type,
             "log_ratio_clip": cfg.log_ratio_clip,
             "chunk_tokens": cfg.chunk_tokens,
+            "opd_topk_coef": cfg.opd_topk_coef,
+            "opd_jsd_beta": cfg.opd_jsd_beta,
+            "opd_temperature": cfg.opd_temperature,
+            "opd_scale_by_temp_sq": cfg.opd_scale_by_temp_sq,
+            "opd_topk_chunk_tokens": cfg.opd_topk_chunk_tokens,
         }
 
     def _rl_loss(self, logits, tensors: TensorBatch, *, advantages, **kwargs):
@@ -929,6 +1015,26 @@ class TensorPlayTrainer(BaseTrainer):
         }
 
 
+def _slice_optional_rows(val: Any, start: int, stop: int) -> Any:
+    if val is None:
+        return None
+    if isinstance(val, tp.Tensor):
+        return val[start:stop]
+    if not val:
+        return val
+    return val[start:stop]
+
+
+def _trim_optional_seq(val: Any, trim_len: int) -> Any:
+    if val is None:
+        return None
+    if isinstance(val, tp.Tensor):
+        return val[:, :trim_len]
+    if not val:
+        return val
+    return [row[:trim_len] for row in val]
+
+
 def _slice_batch(batch: RLBatch, start: int, stop: int) -> RLBatch:
     return RLBatch(
         input_ids=batch.input_ids[start:stop],
@@ -944,6 +1050,12 @@ def _slice_batch(batch: RLBatch, start: int, stop: int) -> RLBatch:
         routed_experts=batch.routed_experts[start:stop],
         modality_mask=batch.modality_mask[start:stop],
         media_attachments=batch.media_attachments[start:stop],
+        teacher_logprobs=batch.teacher_logprobs[start:stop],
+        opd_weights=batch.opd_weights[start:stop],
+        token_opd_weights=_slice_optional_rows(batch.token_opd_weights, start, stop),
+        teacher_topk_ids=_slice_optional_rows(batch.teacher_topk_ids, start, stop),
+        teacher_topk_logprobs=_slice_optional_rows(batch.teacher_topk_logprobs, start, stop),
+        is_off_policy=_slice_optional_rows(batch.is_off_policy, start, stop),
     )
 
 
@@ -986,7 +1098,18 @@ def _slice_batch_trimmed(batch: RLBatch, start: int, stop: int) -> RLBatch:
         routed_experts=[row[:trim_len] for row in sub.routed_experts],
         modality_mask=[row[:trim_len] for row in sub.modality_mask],
         media_attachments=sub.media_attachments,
+        teacher_logprobs=[row[:trim_len] for row in sub.teacher_logprobs],
+        opd_weights=sub.opd_weights,
+        token_opd_weights=_trim_optional_seq(sub.token_opd_weights, trim_len),
+        teacher_topk_ids=_trim_optional_seq(sub.teacher_topk_ids, trim_len),
+        teacher_topk_logprobs=_trim_optional_seq(sub.teacher_topk_logprobs, trim_len),
+        is_off_policy=sub.is_off_policy,
     )
 
 
-__all__ = ["AdaptiveKLController", "MANIFEST", "TensorPlayTrainer", "TrainerConfig"]
+__all__ = [
+    "AdaptiveKLController",
+    "MANIFEST",
+    "TensorPlayTrainer",
+    "TrainerConfig",
+]

@@ -46,6 +46,8 @@ from . import diffusion as _diffusion  # noqa: F401
 from . import distill as _distill  # noqa: F401
 from . import ratio_weighted as _ratio_weighted  # noqa: F401
 from .diffusion import diffu_grpo_loss
+from .distill import topk_skew_jsd_loss, topk_skew_jsd_loss_with_head
+from ..logprobs import token_topk_logprobs_with_head
 
 LOSS_TYPES: tuple[str, ...] = tuple(LOSS_REGISTRY.keys())
 
@@ -283,6 +285,11 @@ def policy_loss(
     head_bias=None,
     logit_scale: float = 1.0,
     causal_shift: bool | None = None,
+    opd_topk_coef: float = 0.0,
+    opd_jsd_beta: float = 0.5,
+    opd_temperature: float = 1.0,
+    opd_scale_by_temp_sq: bool = True,
+    opd_topk_chunk_tokens: int = 128,
     **loss_options: Any,
 ) -> tuple[Any, dict[str, Any]]:
     """Compute ``(scalar loss, diagnostics dict of tensors)`` via the loss registry.
@@ -404,6 +411,23 @@ def policy_loss(
         "sequence" if loss_type == "gspo" else importance_sampling_level
     )
 
+    # Hybrid on-policy + off-policy support:
+    # Mask off-policy / teacher-guided rows out of the on-policy RL policy-gradient
+    # importance ratio so they never blow up exp(new_lp - old_lp), while still applying
+    # Base KL anchor (kl_coef) and Dense Top-K Skew-JSD across all valid tokens!
+    full_mask = mask
+    raw_off_policy = getattr(tensors, "is_off_policy", None)
+    has_off_policy_rows = False
+    if raw_off_policy is not None and loss_type not in ("reverse_kl", "opd"):
+        off_b = raw_off_policy.to(device=new_logprobs.device, dtype=tp.bool)
+        if bool(off_b.any().to("cpu").item()):
+            has_off_policy_rows = True
+            on_policy_mask = full_mask * (~off_b).to(full_mask.dtype).unsqueeze(-1)
+        else:
+            on_policy_mask = full_mask
+    else:
+        on_policy_mask = full_mask
+
     ctx = LossContext(
         loss_type=loss_type,
         logits=logits,
@@ -413,16 +437,16 @@ def policy_loss(
         _log_ratio=None,
         _coef_1=None,
         is_ratio=is_ratio,
-        _per_token_kl=per_token_kl,
+        _per_token_kl=None if has_off_policy_rows else per_token_kl,
         _kl_mean=None,
-        mask=mask,
+        mask=on_policy_mask,
         _denom=None,
         adv=adv,
         tensors=tensors,
         epsilon_low=epsilon_low,
         epsilon_high=high,
         delta=delta,
-        kl_coef=kl_coef,
+        kl_coef=0.0 if has_off_policy_rows else kl_coef,
         off_policy_threshold=off_policy_threshold,
         max_completion_length=max_completion_length,
         global_token_count=global_token_count,
@@ -441,9 +465,60 @@ def policy_loss(
     if extra_diag:
         eager_diag.update(extra_diag)
 
+    if has_off_policy_rows and kl_coef != 0.0 and per_token_kl is not None:
+        full_denom = full_mask.sum().clamp(min=1.0)
+        full_kl_mean = masked_mean(per_token_kl, full_mask, full_denom)
+        loss = loss + float(kl_coef) * full_kl_mean
+        eager_diag["kl"] = full_kl_mean.detach()
+        eager_diag["loss"] = loss
+
+    # Optional Dense Top-K Generalized Skew-JSD distillation term (O(1)-VRAM chunked!).
+    tk_ids = getattr(tensors, "teacher_topk_ids", None)
+    tk_lps = getattr(tensors, "teacher_topk_logprobs", None)
+    if float(opd_topk_coef) > 0.0 and tk_ids is not None and tk_lps is not None:
+        eff_tok_w = full_mask.to(tp.float32)
+        seq_opd_w = getattr(tensors, "opd_weights", None)
+        if seq_opd_w is not None:
+            eff_tok_w = eff_tok_w * seq_opd_w.to(device=eff_tok_w.device, dtype=tp.float32).unsqueeze(-1)
+        tok_opd_w = getattr(tensors, "token_opd_weights", None)
+        if tok_opd_w is not None:
+            eff_tok_w = eff_tok_w * tok_opd_w.to(device=eff_tok_w.device, dtype=tp.float32)
+        if head_weight is not None:
+            topk_loss, topk_diag = topk_skew_jsd_loss_with_head(
+                logits,
+                head_weight,
+                tk_ids,
+                tk_lps,
+                mask=(eff_tok_w > 0.0).to(tp.float32),
+                token_weights=eff_tok_w,
+                head_bias=head_bias,
+                logit_scale=logit_scale,
+                beta=float(opd_jsd_beta),
+                temperature=float(opd_temperature),
+                scale_by_temperature_sq=bool(opd_scale_by_temp_sq),
+                seq_chunk_size=int(opd_topk_chunk_tokens),
+                causal_shift=use_causal_shift,
+            )
+        else:
+            topk_loss, topk_diag = topk_skew_jsd_loss(
+                logits,
+                tk_ids,
+                tk_lps,
+                mask=(eff_tok_w > 0.0).to(tp.float32),
+                token_weights=eff_tok_w,
+                beta=float(opd_jsd_beta),
+                temperature=float(opd_temperature),
+                scale_by_temperature_sq=bool(opd_scale_by_temp_sq),
+                seq_chunk_size=int(opd_topk_chunk_tokens),
+                causal_shift=use_causal_shift,
+            )
+        loss = loss + float(opd_topk_coef) * topk_loss
+        eager_diag.update(topk_diag)
+        eager_diag["loss"] = loss
+
     if entropy_coef:
         assert entropy_tokens is not None
-        entropy_mean = masked_mean(entropy_tokens, mask, ctx.denom)
+        entropy_mean = masked_mean(entropy_tokens, full_mask, full_mask.sum().clamp(min=1.0))
         loss = loss - entropy_coef * entropy_mean
         eager_diag["entropy"] = entropy_mean
         eager_diag["loss"] = loss
@@ -460,13 +535,12 @@ def policy_loss(
             tensors.sampling_logprobs.detach() if is_ratio is not None else old.detach()
         )
         adv_det = adv.detach()
-    if extra_diag:
-        pending_keys.difference_update(extra_diag)
+    pending_keys.difference_update(eager_diag)
 
     state = (
         ctx._coef_1.detach() if ctx._coef_1 is not None else None,
         is_ratio.detach() if is_ratio is not None else None,
-        mask.detach(),
+        on_policy_mask.detach(),
         ctx._row_mask_sum.detach() if ctx._row_mask_sum is not None else None,
         ctx._denom.detach() if ctx._denom is not None else None,
         new_logprobs.detach(),
@@ -505,4 +579,7 @@ __all__ = [
     "token_logprobs_and_entropy",
     "token_logprobs_and_entropy_with_head",
     "token_logprobs_with_head",
+    "token_topk_logprobs_with_head",
+    "topk_skew_jsd_loss",
+    "topk_skew_jsd_loss_with_head",
 ]

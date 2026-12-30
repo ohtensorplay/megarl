@@ -55,6 +55,19 @@ class TrajectoryRecord:
     sampling_logprobs: list[float] = field(default_factory=list, kw_only=True)
     # MoE router expert ids per sampled token (empty for dense models).
     routed_experts: list[list[int]] = field(default_factory=list, kw_only=True)
+    # Optional precomputed teacher token logprobs aligned with response tokens
+    # for phase-separated zero-extra-VRAM On-Policy Distillation (local-only).
+    teacher_logprobs: list[float] | None = field(default=None, kw_only=True)
+    # Per-sequence OPD weight (e.g. 1.0 for OPD targets, 0.0 for Base-anchor prompts).
+    opd_weight: float = field(default=1.0, kw_only=True)
+    # Optional response-aligned per-token OPD weights (e.g. Think/Reply decoupling or 0.0 forced prefix).
+    token_opd_weights: list[float] | None = field(default=None, kw_only=True)
+    # Optional response-aligned dense Teacher Top-K indices [R, K] & logprobs [R, K].
+    teacher_topk_ids: list[list[int]] | None = field(default=None, kw_only=True)
+    teacher_topk_logprobs: list[list[float]] | None = field(default=None, kw_only=True)
+    # True for off-policy / teacher-guided trajectories (masked from on-policy RL PG ratio,
+    # trained via Dense Top-K Skew-JSD + Base KL anchor).
+    is_off_policy: bool = field(default=False, kw_only=True)
 
 
 @dataclass(frozen=True, slots=True)
@@ -254,7 +267,15 @@ def encode(message: Any) -> bytes:
     kind = type(message).__name__
     if kind not in KINDS:
         raise TypeError(f"not a megaRL contract message: {kind}")
-    return _native().encode(kind, json.dumps(asdict(message), separators=(",", ":")))
+    payload = asdict(message)
+    if kind == "TrajectoryRecord":
+        payload.pop("teacher_logprobs", None)
+        payload.pop("opd_weight", None)
+        payload.pop("token_opd_weights", None)
+        payload.pop("teacher_topk_ids", None)
+        payload.pop("teacher_topk_logprobs", None)
+        payload.pop("is_off_policy", None)
+    return _native().encode(kind, json.dumps(payload, separators=(",", ":")))
 
 
 def decode(frame: bytes) -> tuple[str, Any]:
@@ -321,7 +342,15 @@ def validate(message: Any) -> None:
     kind = type(message).__name__
     if kind not in KINDS:
         raise TypeError(f"not a megaRL contract message: {kind}")
-    _native().validate(kind, json.dumps(asdict(message), separators=(",", ":")))
+    payload = asdict(message)
+    if kind == "TrajectoryRecord":
+        payload.pop("teacher_logprobs", None)
+        payload.pop("opd_weight", None)
+        payload.pop("token_opd_weights", None)
+        payload.pop("teacher_topk_ids", None)
+        payload.pop("teacher_topk_logprobs", None)
+        payload.pop("is_off_policy", None)
+    _native().validate(kind, json.dumps(payload, separators=(",", ":")))
 
 
 def protocol_version() -> int:

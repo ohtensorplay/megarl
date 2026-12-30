@@ -318,3 +318,249 @@ def test_controller_dpo_step_calls_dpo_update():
     assert result is not None
     assert trainer.calls and trainer.calls[0][0] == trainer.calls[0][1]
     assert result.token_count > 0
+
+
+# --- Phase-separated zero-VRAM OPD (precomputed teacher_logprobs) ------------
+
+
+def test_precomputed_teacher_opd_gspo_sign_clip_and_weight_masking():
+    """Verify zero-VRAM precomputed OPD: teacher_model=None, exact k1 sign, opd_weight=0, clip."""
+    import sys
+
+    from megarl.reward import has_signal
+
+    had_torch = "torch" in sys.modules
+
+    # 1. Exact k1 gradient sign check with loss_type="gspo", opd_kl_coef=1.0, reward=0.0
+    tp.manual_seed(42)
+    policy = TinyPolicy(vocab=8, hidden=8)
+    prompt = [1, 2]
+    resp = [3, 4]
+    with tp.no_grad():
+        init_logits = policy(tp.tensor([prompt + resp], dtype=tp.long))
+        init_lp_full = F.log_softmax(init_logits, dim=-1)
+        # causal_shift=True: logits[:, t-1] predicts input_ids[:, t]
+        lp_tok0 = float(init_lp_full[0, 1, resp[0]].item())
+        lp_tok1 = float(init_lp_full[0, 2, resp[1]].item())
+
+    # Positive advantage (+1.5) when teacher likes token MORE than student -> student prob MUST increase
+    rec_pos = TrajectoryRecord(
+        request_id=1,
+        prompt_len=2,
+        token_ids=resp,
+        logprobs=[lp_tok0, lp_tok1],
+        top_logprobs=[],
+        policy_versions=[0, 0],
+        reward=0.0,
+        finish_reason=0,
+        payload_handle=None,
+        teacher_logprobs=[lp_tok0 + 1.5, lp_tok1 + 1.5],
+        opd_weight=1.0,
+    )
+    assert has_signal([rec_pos, rec_pos]) is True
+
+    cfg = TrainerConfig(
+        loss_type="gspo",
+        opd_kl_coef=1.0,
+        opd_estimator="k1",
+        opd_advantage_clip=5.0,
+        kl_coef=0.0,
+        learning_rate=5e-2,
+        micro_batch_size=2,
+    )
+    trainer_pos = TensorPlayTrainer(policy, cfg, teacher_model=None)
+    batch_pos = collate([from_trajectory(rec_pos, prompt)])
+    m_pos = trainer_pos.update(batch_pos, [0.0])
+    assert math.isfinite(m_pos["train/loss"])
+    assert "train/opd_reverse_kl" in m_pos
+    with tp.no_grad():
+        after_pos = F.log_softmax(policy(tp.tensor([prompt + resp], dtype=tp.long)), dim=-1)
+        delta_pos = (
+            float(after_pos[0, 1, resp[0]].item()) - lp_tok0
+            + float(after_pos[0, 2, resp[1]].item()) - lp_tok1
+        )
+    assert delta_pos > 0.0, f"Expected student logprob to increase when teacher > student, got {delta_pos}"
+
+    # Negative advantage (-1.5) when teacher dislikes student token -> student prob MUST decrease
+    tp.manual_seed(42)
+    policy_neg = TinyPolicy(vocab=8, hidden=8)
+    rec_neg = TrajectoryRecord(
+        request_id=2,
+        prompt_len=2,
+        token_ids=resp,
+        logprobs=[lp_tok0, lp_tok1],
+        top_logprobs=[],
+        policy_versions=[0, 0],
+        reward=0.0,
+        finish_reason=0,
+        payload_handle=None,
+        teacher_logprobs=[lp_tok0 - 1.5, lp_tok1 - 1.5],
+        opd_weight=1.0,
+    )
+    trainer_neg = TensorPlayTrainer(policy_neg, cfg, teacher_model=None)
+    batch_neg = collate([from_trajectory(rec_neg, prompt)])
+    trainer_neg.update(batch_neg, [0.0])
+    with tp.no_grad():
+        after_neg = F.log_softmax(policy_neg(tp.tensor([prompt + resp], dtype=tp.long)), dim=-1)
+        delta_neg = (
+            float(after_neg[0, 1, resp[0]].item()) - lp_tok0
+            + float(after_neg[0, 2, resp[1]].item()) - lp_tok1
+        )
+    assert delta_neg < 0.0, f"Expected student logprob to decrease when teacher < student, got {delta_neg}"
+
+    # 2. opd_weight=0.0 masks OPD completely (zero grad when reward=0 & kl_coef=0)
+    tp.manual_seed(42)
+    policy_zero = TinyPolicy(vocab=8, hidden=8)
+    rec_zero = TrajectoryRecord(
+        request_id=3,
+        prompt_len=2,
+        token_ids=resp,
+        logprobs=[lp_tok0, lp_tok1],
+        top_logprobs=[],
+        policy_versions=[0, 0],
+        reward=0.0,
+        finish_reason=0,
+        payload_handle=None,
+        teacher_logprobs=[lp_tok0 - 50.0, lp_tok1 + 50.0],
+        opd_weight=0.0,
+    )
+    assert has_signal([rec_zero, rec_zero]) is False
+    trainer_zero = TensorPlayTrainer(policy_zero, cfg, teacher_model=None)
+    trainer_zero.update(collate([from_trajectory(rec_zero, prompt)]), [0.0], dry_run=True)
+    assert float(policy_zero.head.weight.grad.abs().sum().item()) == 0.0
+
+    # Pure anchor batch (teacher_logprobs=None, opd_weight=0.0) also succeeds cleanly with teacher_model=None
+    rec_anchor = TrajectoryRecord(
+        request_id=4,
+        prompt_len=2,
+        token_ids=resp,
+        logprobs=[lp_tok0, lp_tok1],
+        top_logprobs=[],
+        policy_versions=[0, 0],
+        reward=0.0,
+        finish_reason=0,
+        payload_handle=None,
+        teacher_logprobs=None,
+        opd_weight=0.0,
+    )
+    m_anchor = trainer_zero.update(collate([from_trajectory(rec_anchor, prompt)]), [0.0], dry_run=True)
+    assert math.isfinite(m_anchor["train/loss"])
+
+    # 3. opd_advantage_clip clamps extreme outlier teacher-student deltas symmetrically
+    tp.manual_seed(42)
+    p_clip_extreme = TinyPolicy(vocab=8, hidden=8)
+    tp.manual_seed(42)
+    p_clip_exact = TinyPolicy(vocab=8, hidden=8)
+    cfg_clip = TrainerConfig(
+        loss_type="gspo",
+        opd_kl_coef=1.0,
+        opd_estimator="k1",
+        opd_advantage_clip=2.0,
+        kl_coef=0.0,
+        learning_rate=1e-2,
+    )
+    rec_extreme = TrajectoryRecord(
+        request_id=5,
+        prompt_len=2,
+        token_ids=resp,
+        logprobs=[lp_tok0, lp_tok1],
+        top_logprobs=[],
+        policy_versions=[0, 0],
+        reward=0.0,
+        finish_reason=0,
+        payload_handle=None,
+        teacher_logprobs=[lp_tok0 - 100.0, lp_tok1 + 100.0],
+        opd_weight=1.0,
+    )
+    rec_clamped = TrajectoryRecord(
+        request_id=6,
+        prompt_len=2,
+        token_ids=resp,
+        logprobs=[lp_tok0, lp_tok1],
+        top_logprobs=[],
+        policy_versions=[0, 0],
+        reward=0.0,
+        finish_reason=0,
+        payload_handle=None,
+        teacher_logprobs=[lp_tok0 - 2.0, lp_tok1 + 2.0],
+        opd_weight=1.0,
+    )
+    m_ext = TensorPlayTrainer(p_clip_extreme, cfg_clip, teacher_model=None).update(
+        collate([from_trajectory(rec_extreme, prompt)]), [0.0], dry_run=True
+    )
+    m_clm = TensorPlayTrainer(p_clip_exact, cfg_clip, teacher_model=None).update(
+        collate([from_trajectory(rec_clamped, prompt)]), [0.0], dry_run=True
+    )
+    assert math.isclose(m_ext["train/loss"], m_clm["train/loss"], abs_tol=1e-6)
+    assert float((p_clip_extreme.head.weight.grad - p_clip_exact.head.weight.grad).abs().max().item()) < 1e-6
+
+    # 4. Missing both teacher_model and precomputed teacher_logprobs raises cleanly
+    rec_no_teacher = TrajectoryRecord(
+        request_id=7,
+        prompt_len=2,
+        token_ids=resp,
+        logprobs=[lp_tok0, lp_tok1],
+        top_logprobs=[],
+        policy_versions=[0, 0],
+        reward=0.0,
+        finish_reason=0,
+        payload_handle=None,
+    )
+    with pytest.raises(ValueError, match="requires either teacher_model or precomputed"):
+        TensorPlayTrainer(TinyPolicy(), cfg, teacher_model=None).update(
+            collate([from_trajectory(rec_no_teacher, prompt)]), [0.0]
+        )
+
+    assert ("torch" in sys.modules) == had_torch
+
+
+def test_controller_pure_opd_does_not_drop_zero_reward_groups():
+    """Controller keeps all-zero-reward groups when trainer has opd_kl_coef > 0."""
+    from megarl.controller import Controller, ControllerConfig, Prompt
+    from megarl.observability import Telemetry
+
+    class OpdRollout:
+        def generate(self, request):
+            for i in range(request.n):
+                yield TrajectoryRecord(
+                    request_id=request.request_id,
+                    prompt_len=len(request.prompt_token_ids),
+                    token_ids=[3, 4],
+                    logprobs=[-1.0, -1.0],
+                    top_logprobs=[],
+                    policy_versions=[request.policy_version, request.policy_version],
+                    reward=None,
+                    finish_reason=0,
+                    payload_handle=None,
+                    teacher_logprobs=[-0.4, -1.6],
+                    opd_weight=1.0,
+                )
+
+        def reload_weights(self, path, expected_digest=None):
+            pass
+
+    tp.manual_seed(99)
+    trainer = TensorPlayTrainer(
+        TinyPolicy(vocab=8, hidden=8),
+        TrainerConfig(
+            loss_type="gspo",
+            opd_kl_coef=1.0,
+            opd_estimator="k1",
+            opd_advantage_clip=5.0,
+            kl_coef=0.0,
+            learning_rate=1e-2,
+        ),
+        teacher_model=None,
+    )
+    controller = Controller(
+        ControllerConfig(group_size=2, max_tokens_per_batch=128),
+        rollout=OpdRollout(),
+        reward_fn=lambda record: 0.0,
+        trainer=trainer,
+        telemetry=Telemetry(),
+    )
+    res = controller.step([Prompt(1, [1, 2])])
+    assert res is not None
+    assert res.dropped_groups == 0
+    assert res.token_count > 0
+    assert "train/loss" in res.trainer_metrics and math.isfinite(res.trainer_metrics["train/loss"])

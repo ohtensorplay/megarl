@@ -77,8 +77,51 @@ class TensorBatch(CoreTensorBatch):
         )
         # Optional reference-model logprobs for an explicit KL(target) term.
         self.ref_logprobs: object | None = None
-        # Optional teacher logprobs for reverse-KL / OPD.
-        self.teacher_logprobs: object | None = None
+        # Optional precomputed teacher logprobs for phase-separated reverse-KL / OPD.
+        raw_teacher = getattr(batch, "teacher_logprobs", None)
+        self.teacher_logprobs: object | None = (
+            tp.tensor(raw_teacher, dtype=tp.float32, device=device)
+            if raw_teacher and any(raw_teacher)
+            else None
+        )
+        # Optional per-sequence OPD weight vector [B] (e.g. 0.0 for Base-anchor prompts).
+        raw_opd_w = getattr(batch, "opd_weights", None)
+        self.opd_weights: object | None = (
+            tp.tensor(raw_opd_w, dtype=tp.float32, device=device)
+            if raw_opd_w
+            else None
+        )
+        # Optional per-token OPD weight matrix [B, L] (Think/Reply decoupling & prefix masking).
+        raw_tok_opd_w = getattr(batch, "token_opd_weights", None)
+        if isinstance(raw_tok_opd_w, tp.Tensor):
+            self.token_opd_weights: object | None = raw_tok_opd_w.to(dtype=tp.float32, device=device)
+        elif raw_tok_opd_w and any(raw_tok_opd_w):
+            self.token_opd_weights = tp.tensor(raw_tok_opd_w, dtype=tp.float32, device=device)
+        else:
+            self.token_opd_weights = None
+        # Optional precomputed dense Teacher Top-K indices [B, L, K] & logprobs [B, L, K].
+        raw_tk_ids = getattr(batch, "teacher_topk_ids", None)
+        if isinstance(raw_tk_ids, tp.Tensor):
+            self.teacher_topk_ids: object | None = raw_tk_ids.to(dtype=tp.long, device=device)
+        elif raw_tk_ids and any(raw_tk_ids):
+            self.teacher_topk_ids = tp.tensor(raw_tk_ids, dtype=tp.long, device=device)
+        else:
+            self.teacher_topk_ids = None
+        raw_tk_lps = getattr(batch, "teacher_topk_logprobs", None)
+        if isinstance(raw_tk_lps, tp.Tensor):
+            self.teacher_topk_logprobs: object | None = raw_tk_lps.to(dtype=tp.float32, device=device)
+        elif raw_tk_lps and any(raw_tk_lps):
+            self.teacher_topk_logprobs = tp.tensor(raw_tk_lps, dtype=tp.float32, device=device)
+        else:
+            self.teacher_topk_logprobs = None
+        # Optional per-sequence off-policy flag [B] (True = skip on-policy RL PG ratio).
+        raw_off = getattr(batch, "is_off_policy", None)
+        if isinstance(raw_off, tp.Tensor):
+            self.is_off_policy: object | None = raw_off.to(dtype=tp.bool, device=device)
+        elif raw_off:
+            self.is_off_policy = tp.tensor([bool(x) for x in raw_off], dtype=tp.bool, device=device)
+        else:
+            self.is_off_policy = None
 
 
 def _active_flat_indices(mask: Any, n_tok: int, device: Any) -> Any | None:

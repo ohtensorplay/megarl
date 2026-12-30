@@ -464,12 +464,321 @@ class NcclWeightSync:
         return stats
 
 
+def _sync_device_for_tensor(tensor: tp.Tensor) -> None:
+    dev_type = tensor.device.type
+    if dev_type == "cuda" and tp.cuda.is_available():
+        tp.cuda.synchronize()
+    else:
+        sync_fn = getattr(tp.accelerator, "synchronize", None)
+        if callable(sync_fn) and dev_type != "cpu":
+            try:
+                sync_fn()
+            except Exception:
+                pass
+
+
+class DeviceTensorCache:
+    """Backend-agnostic Device-resident shared tensor cache for RL train/rollout handoff.
+
+    Eliminates Ray/host serialization overhead during frequent RL train <->
+    rollout transitions (similar in spirit to CANN's TensorCache, but native
+    to TensorPlay with zero Ray dependency and portable across CUDA, Ascend
+    NPU, DCU, MetaX, MPS, and CPU).
+
+    Buffers are allocated once on the accelerator and updated in-place so
+    their ``data_ptr()`` stays invariant across policy versions (Graph-safe).
+    """
+
+    def __init__(self, *, synchronize_on_publish: bool = True) -> None:
+        self.synchronize_on_publish = bool(synchronize_on_publish)
+        self._buffers: dict[str, tp.Tensor] = {}
+        self._generations: dict[str, int] = {}
+        self.version: int = -1
+        self.reused_copies: int = 0
+        self.allocations: int = 0
+        self.last_publish_ms: float = 0.0
+
+    @property
+    def total_bytes(self) -> int:
+        return sum(int(t.numel()) * int(t.element_size()) for t in self._buffers.values())
+
+    def keys(self) -> tuple[str, ...]:
+        return tuple(sorted(self._buffers))
+
+    def get(self, name: str) -> tp.Tensor | None:
+        return self._buffers.get(name)
+
+    def publish(
+        self,
+        trainer_or_tensors: Any,
+        *,
+        version: int,
+        partial: bool = False,
+        names: tuple[str, ...] | None = None,
+    ) -> dict[str, Any]:
+        """Copy live policy tensors in-place into the persistent Device cache."""
+        t0 = time.perf_counter()
+        live = (
+            {str(k): v.detach() for k, v in trainer_or_tensors.items()}
+            if isinstance(trainer_or_tensors, Mapping)
+            else _extract_live_named_tensors(trainer_or_tensors)
+        )
+        if names is not None:
+            selected = {k: live[k] for k in names if k in live}
+            partial = partial or (len(selected) < len(live))
+        else:
+            selected = live
+
+        changed_bytes = 0
+        anchor: tp.Tensor | None = None
+        for name in sorted(selected):
+            src = selected[name]
+            if not src.is_contiguous():
+                src = src.contiguous()
+            anchor = src
+            dst = self._buffers.get(name)
+            if (
+                dst is not None
+                and tuple(dst.shape) == tuple(src.shape)
+                and dst.dtype == src.dtype
+                and dst.device == src.device
+            ):
+                dst.copy_(src)
+                self.reused_copies += 1
+            else:
+                self._buffers[name] = src.clone()
+                self.allocations += 1
+            self._generations[name] = int(version)
+            changed_bytes += int(src.numel()) * int(src.element_size())
+
+        if self.synchronize_on_publish and anchor is not None:
+            _sync_device_for_tensor(anchor)
+
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        self.version = int(version)
+        self.last_publish_ms = elapsed_ms
+        return {
+            "ok": True,
+            "transport": "device_tensor_cache",
+            "version": int(version),
+            "partial": bool(partial),
+            "changed_tensors": len(selected),
+            "changed_bytes": changed_bytes,
+            "cached_bytes": self.total_bytes,
+            "reused_copies": self.reused_copies,
+            "allocations": self.allocations,
+            "sync_ms": elapsed_ms,
+        }
+
+    def apply_to(
+        self,
+        rollout_or_targets: Any,
+        *,
+        partial: bool = False,
+        names: tuple[str, ...] | None = None,
+        compute_digest: bool = False,
+    ) -> dict[str, Any]:
+        """Deliver cached Device tensor views directly into a rollout engine or tensor map."""
+        t0 = time.perf_counter()
+        if names is not None:
+            view = {k: self._buffers[k] for k in names if k in self._buffers}
+            partial = partial or (len(view) < len(self._buffers))
+        else:
+            view = dict(self._buffers)
+
+        if isinstance(rollout_or_targets, Mapping):
+            copied = 0
+            for k, src in view.items():
+                if k in rollout_or_targets:
+                    rollout_or_targets[k].detach().copy_(src)
+                    copied += 1
+            out: dict[str, Any] = {"ok": True, "applied_tensors": copied}
+        else:
+            update = getattr(rollout_or_targets, "update_weights_from_tensors", None)
+            if not callable(update):
+                raise TypeError(
+                    "rollout_or_targets must be a tensor mapping or expose update_weights_from_tensors"
+                )
+            res = update(view, partial=partial, compute_digest=compute_digest)
+            out = dict(res) if isinstance(res, Mapping) else {"ok": True}
+
+        out.update(
+            {
+                "version": self.version,
+                "transport": "device_tensor_cache",
+                "partial": bool(partial),
+                "apply_ms": (time.perf_counter() - t0) * 1000.0,
+            }
+        )
+        return out
+
+    def evict(self, names: tuple[str, ...] | None = None) -> int:
+        if names is None:
+            n = len(self._buffers)
+            self._buffers.clear()
+            self._generations.clear()
+            return n
+        removed = 0
+        for name in names:
+            if name in self._buffers:
+                del self._buffers[name]
+                self._generations.pop(name, None)
+                removed += 1
+        return removed
+
+    def stats(self) -> dict[str, Any]:
+        return {
+            "version": self.version,
+            "tensors": len(self._buffers),
+            "cached_bytes": self.total_bytes,
+            "reused_copies": self.reused_copies,
+            "allocations": self.allocations,
+            "last_publish_ms": self.last_publish_ms,
+        }
+
+
+def sync_expert_weights_alltoallv(
+    local_experts: tp.Tensor,
+    *,
+    num_experts: int,
+    src_ep_size: int,
+    dst_ep_size: int,
+    rank: int,
+    world_size: int | None = None,
+    group: Any = None,
+    all_to_all_single_fn: Any = None,
+) -> tp.Tensor:
+    """Directed zero-redundancy ``AlltoAllV`` expert parameter transfer across EP ranks.
+
+    Moves only the intersecting expert slices between trainer EP (``src_ep_size``)
+    and rollout EP (``dst_ep_size``), avoiding full-expert ``AllGather`` memory
+    spikes during RL train -> rollout weight switches.
+    """
+    from .moe import plan_ep_alltoallv_transfer
+
+    ws = int(world_size) if world_size is not None else max(int(src_ep_size), int(dst_ep_size))
+    if rank < 0 or rank >= ws:
+        raise ValueError(f"rank {rank} out of range for world_size {ws}")
+    transfers = plan_ep_alltoallv_transfer(num_experts, src_ep_size, dst_ep_size)
+    tail_shape = tuple(int(d) for d in local_experts.shape[1:])
+    dst_per = num_experts // dst_ep_size
+
+    if ws == 1 and src_ep_size == 1 and dst_ep_size == 1:
+        return local_experts.contiguous()
+
+    send_splits = [0] * ws
+    recv_splits = [0] * ws
+    send_chunks: list[tp.Tensor] = []
+    recv_slices = []
+
+    for sl in transfers:
+        if sl.src_rank == rank:
+            send_splits[sl.dst_rank] += sl.count
+            send_chunks.append(
+                local_experts[sl.src_local_start : sl.src_local_start + sl.count].contiguous()
+            )
+        if sl.dst_rank == rank:
+            recv_splits[sl.src_rank] += sl.count
+            recv_slices.append(sl)
+
+    send_buf = (
+        tp.cat(send_chunks, dim=0).contiguous()
+        if send_chunks
+        else tp.empty((0,) + tail_shape, dtype=local_experts.dtype, device=local_experts.device)
+    )
+    total_recv = sum(recv_splits)
+    recv_buf = tp.empty(
+        (total_recv,) + tail_shape, dtype=local_experts.dtype, device=local_experts.device
+    )
+
+    if all_to_all_single_fn is not None:
+        all_to_all_single_fn(
+            recv_buf,
+            send_buf,
+            output_split_sizes=recv_splits,
+            input_split_sizes=send_splits,
+            group=group,
+        )
+    else:
+        import tensorplay.distributed as dist
+
+        if not dist.is_available() or not dist.is_initialized():
+            raise RuntimeError(
+                "sync_expert_weights_alltoallv requires an initialized tensorplay.distributed group "
+                "or an explicit all_to_all_single_fn"
+            )
+        dist.all_to_all_single(
+            recv_buf,
+            send_buf,
+            output_split_sizes=recv_splits,
+            input_split_sizes=send_splits,
+            group=group,
+        )
+
+    if total_recv == 0:
+        return recv_buf
+
+    # Place received slices in canonical dst_local order.
+    ordered_dst = tp.empty(
+        (dst_per,) + tail_shape, dtype=local_experts.dtype, device=local_experts.device
+    )
+    cursor = 0
+    for src_r in range(ws):
+        for sl in recv_slices:
+            if sl.src_rank == src_r:
+                ordered_dst[sl.dst_local_start : sl.dst_local_start + sl.count].copy_(
+                    recv_buf[cursor : cursor + sl.count]
+                )
+                cursor += sl.count
+    return ordered_dst
+
+
+class EpAlltoAllVWeightSync:
+    """Zero-redundancy EP-aware MoE weight synchronizer using directed ``AlltoAllV``."""
+
+    def __init__(
+        self,
+        *,
+        num_experts: int,
+        src_ep_size: int,
+        dst_ep_size: int,
+        group: Any = None,
+        all_to_all_single_fn: Any = None,
+    ) -> None:
+        self.num_experts = int(num_experts)
+        self.src_ep_size = int(src_ep_size)
+        self.dst_ep_size = int(dst_ep_size)
+        self.group = group
+        self.all_to_all_single_fn = all_to_all_single_fn
+
+    def sync_tensor(
+        self,
+        local_experts: tp.Tensor,
+        *,
+        rank: int,
+        world_size: int | None = None,
+    ) -> tp.Tensor:
+        return sync_expert_weights_alltoallv(
+            local_experts,
+            num_experts=self.num_experts,
+            src_ep_size=self.src_ep_size,
+            dst_ep_size=self.dst_ep_size,
+            rank=rank,
+            world_size=world_size,
+            group=self.group,
+            all_to_all_single_fn=self.all_to_all_single_fn,
+        )
+
+
 __all__ = [
     "CudaIpcHandle",
     "CudaIpcPayload",
     "CudaIpcWeightSync",
+    "DeviceTensorCache",
+    "EpAlltoAllVWeightSync",
     "NcclWeightSync",
     "broadcast_named_tensors",
     "export_cuda_ipc_handles",
     "open_cuda_ipc_tensors",
+    "sync_expert_weights_alltoallv",
 ]

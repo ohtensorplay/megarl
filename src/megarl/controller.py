@@ -259,8 +259,17 @@ class Controller:
                 )
             groups.append(scored)
 
-        dropped = sum(not has_signal(group) for group in groups)
-        good_groups = [group for group in groups if has_signal(group)]
+        trainer_cfg = getattr(self.trainer, "config", None)
+        opd_active = bool(
+            trainer_cfg is not None
+            and (
+                float(getattr(trainer_cfg, "opd_kl_coef", 0.0)) > 0.0
+                or float(getattr(trainer_cfg, "opd_topk_coef", 0.0)) > 0.0
+                or getattr(trainer_cfg, "loss_type", "") in ("reverse_kl", "opd")
+            )
+        )
+        dropped = 0 if opd_active else sum(not has_signal(group) for group in groups)
+        good_groups = list(groups) if opd_active else [group for group in groups if has_signal(group)]
         self.telemetry.emit(
             "reward_group_summary",
             groups=len(groups),

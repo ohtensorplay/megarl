@@ -61,7 +61,7 @@
 - **跨运行时统一生命周期（`UnifiedRuntimeLifecycle`）**：以单调 epoch 协调 `TokenRuntime`（`MegaInfer`）与 `GraphRuntime`（`tensorplay.serve`）的 `pause`/`drain`/`sleep`/`wake`，支持共置多模态 RL 的原子显存释放与恢复。
 - **零外部依赖锁页主机内存（`tensorplay.ops.mega.pinned_host_alloc`）**：`src/megarl/hostmem.py` 直接调用 TensorPlay Layer 0 锁页主机内存池，零第三方框架依赖。
 - **逐 Token 版本化与陈旧度准入**：每个采样 token 携带 `(policy_version, processed_logprob, sampling_params)`，在单一 `max_staleness` 容量预算下支持部分 rollout 与并发权重更新。
-- **完整策略损失族与重要性采样校正**：`policy_loss` 覆盖 GRPO、BNPO、Dr.GRPO、DAPO、GSPO、PPO（GAE + value clip）、CISPO、SAPO、LUSPO、VESPO、reverse-KL / OPD，配套 k1/k2/k3/low-var KL 估计器与训练/推理 logprob 偏差校正（`corrections.py`）。
+- **完整策略损失族、稠密 Top-K Skew-JSD OPD 与声明式蒸馏 CLI**：`policy_loss` 覆盖 GRPO、BNPO、Dr.GRPO、DAPO、GSPO、PPO（GAE + value clip）、CISPO、SAPO、LUSPO、VESPO、reverse-KL / OPD，内置 O(1) 显存分块 Top-K 提取（`token_topk_logprobs_with_head`）、可续跑分片 `safetensors` Top-K 缓存（`distill_cache.py`）、可微广义 Skew-JSD 蒸馏（`topk_skew_jsd_loss_with_head`，支持 `beta ∈ [0, 1]`、逐 token `token_opd_weights` 与混合 `is_off_policy`）、纯 JSON 声明式蒸馏/OPD/DARE-TIES CLI（`python -m megarl.distill --recipe <recipe.json> --phase <phase>`）与实时可观测熔断引擎（`circuit_breaker.py`，标准退出码 `42–46`），配套 k1/k2/k3/low-var KL 估计器与训练/推理 logprob 偏差校正（`corrections.py`）。
 - **Agentic RL 与开源环境协议**：`TokenSessionTree`、`AgentLoop`、`CoForkCoordinator`、`TokenSessionProxy`（Token-First / OpenAI / Anthropic）、`ACPClient`，以及解耦的 `OpenEnvBackend`、`MCPEnvBackend` 与 `E2BSandboxBackend`（E2B / AgentENV）。
 - **统一可观测性与离线证据搜索**：`observability.py` 与 `search.py` 委托给 Plane 0.5 `tensorplay-observability`（`tp_observability.search.EvidenceSearch`、`seal_evidence_lock`、`load_locked_entry`），提供 Prometheus `/metrics` 与开箱 Grafana 资产。
 - **领域算法与环境隔离至可选子包 `recipes/`（`megarl-recipes`）**：10 个 dLLM 论文子包、连续流 RL（`megarl_recipes.flow`）与 CUA / 具身 / 足式控制 RL 环境完整保留在可选独立子包 [`recipes/`](recipes/README.md)（`megarl_recipes.{dllm,flow,rl_envs}`），核心 `src/megarl/` 永不依赖配方包。
@@ -104,7 +104,7 @@ cargo test --manifest-path rust/Cargo.toml --workspace --exclude megarl-rs -j 4
 | --- | --- |
 | `src/megarl/contracts.py`、`control.py` | MGRL v1 控制帧与 Rust 陈旧度/版本/租约句柄 |
 | `src/megarl/controller.py`、`async_controller.py` | 同步与异步 RL 编排循环 |
-| `src/megarl/trainer.py`、`losses/` | `TensorPlayTrainer`（复用 `megaTrain.StepExecutor` 与 `megatrain.alignment`）、策略损失族 |
+| `src/megarl/trainer.py`、`logprobs.py`、`losses/`、`distill_cache.py`、`distill_runner.py`、`distill.py`、`circuit_breaker.py` | `TensorPlayTrainer`（复用 `megaTrain.StepExecutor` 与 `megatrain.alignment`）、分块 Top-K 提取与分片 `safetensors` 缓存、Skew-JSD OPD 损失族、声明式 `python -m megarl.distill` CLI 与实时熔断 |
 | `src/megarl/weight_stream.py`、`weights.py`、`quant.py`、`gpu_sync.py`、`rdma.py`、`moe.py` | 统一 `WeightDeltaStream`（`MGWS` v1）、稀疏/量化增量与 CUDA-IPC/NCCL/RDMA 同步 |
 | `src/megarl/lifecycle.py`、`hostmem.py`、`dataplane.py` | `UnifiedRuntimeLifecycle`（`TokenRuntime` + `GraphRuntime`）、Layer 0 `pinned_host_alloc` 内存池与 SHM 数据面 |
 | `src/megarl/rollout.py`、`trt_rollout.py`、`gateway.py`、`worker.py` | MegaInfer / TensorRT Rollout 适配器与共享 Rust 控制面网关客户端 |

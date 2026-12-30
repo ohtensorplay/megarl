@@ -3,13 +3,13 @@
 Trajectories have variable prompt/response lengths. This module builds the two
 things every policy-gradient loss needs: a loss mask that excludes prompt
 tokens, and `cu_seqlens` for varlen attention. Batches are packed by token
-budget with optional CP/TP alignment (ROLL notes `2*CP*TP` alignment).
+budget with optional CP/TP alignment (e.g. `2*CP*TP` multiples).
 """
 
 from __future__ import annotations
 
 import dataclasses
-from typing import Sequence
+from typing import Any, Sequence
 
 from .contracts import (
     AgentMediaAttachment,
@@ -26,7 +26,7 @@ class RLSample:
     old_logprobs: list[float]  # response only, from the generating policy
     versions: list[int]  # response only
     reward: float
-    # Sampling-engine logprobs (vLLM); empty when no mismatch info is available.
+    # Rollout-engine logprobs; empty when no mismatch info is available.
     sampling_logprobs: list[float] = dataclasses.field(default_factory=list, kw_only=True)
     # Optional MoE router expert ids aligned with the response span.
     routed_experts: list[list[int]] = dataclasses.field(default_factory=list, kw_only=True)
@@ -38,6 +38,17 @@ class RLSample:
     media_attachments: list[AgentMediaAttachment] = dataclasses.field(
         default_factory=list, kw_only=True
     )
+    # Optional precomputed teacher logprobs aligned with the response span (phase-separated OPD).
+    teacher_logprobs: list[float] | None = dataclasses.field(default=None, kw_only=True)
+    # Per-sequence OPD weight (1.0 = full OPD, 0.0 = Base-anchor prompt with teacher disabled).
+    opd_weight: float = dataclasses.field(default=1.0, kw_only=True)
+    # Optional response-aligned per-token OPD weights (Think/Reply decoupling & prefix masking).
+    token_opd_weights: list[float] | None = dataclasses.field(default=None, kw_only=True)
+    # Optional response-aligned Teacher Top-K indices [R, K] & logprobs [R, K].
+    teacher_topk_ids: list[list[int]] | None = dataclasses.field(default=None, kw_only=True)
+    teacher_topk_logprobs: list[list[float]] | None = dataclasses.field(default=None, kw_only=True)
+    # True for off-policy / teacher-guided trajectories (excluded from on-policy RL PG ratio).
+    is_off_policy: bool = dataclasses.field(default=False, kw_only=True)
 
     @property
     def response_len(self) -> int:
@@ -58,6 +69,16 @@ class RLSample:
             raise ValueError("sampling_logprobs must align with response tokens")
         if self.routed_experts and len(self.routed_experts) != self.response_len:
             raise ValueError("routed_experts must align with response tokens")
+        if self.teacher_logprobs is not None and len(self.teacher_logprobs) != self.response_len:
+            raise ValueError("teacher_logprobs must align with response tokens")
+        if self.token_opd_weights is not None and len(self.token_opd_weights) != self.response_len:
+            raise ValueError("token_opd_weights must align with response tokens")
+        if self.teacher_topk_ids is not None and len(self.teacher_topk_ids) != self.response_len:
+            raise ValueError("teacher_topk_ids must align with response tokens")
+        if self.teacher_topk_logprobs is not None and len(self.teacher_topk_logprobs) != self.response_len:
+            raise ValueError("teacher_topk_logprobs must align with response tokens")
+        if (self.teacher_topk_ids is None) != (self.teacher_topk_logprobs is None):
+            raise ValueError("teacher_topk_ids and teacher_topk_logprobs must be provided together")
         if self.loss_mask is not None:
             if len(self.loss_mask) != self.response_len:
                 raise ValueError("loss_mask must align with response tokens")
@@ -82,6 +103,12 @@ class RLBatch:
     media_attachments: list[list[AgentMediaAttachment]] = dataclasses.field(
         default_factory=list, kw_only=True
     )
+    teacher_logprobs: list[list[float]] = dataclasses.field(default_factory=list, kw_only=True)
+    opd_weights: list[float] = dataclasses.field(default_factory=list, kw_only=True)
+    token_opd_weights: list[list[float]] | None = dataclasses.field(default=None, kw_only=True)
+    teacher_topk_ids: Any = dataclasses.field(default=None, kw_only=True)
+    teacher_topk_logprobs: Any = dataclasses.field(default=None, kw_only=True)
+    is_off_policy: list[bool] | None = dataclasses.field(default=None, kw_only=True)
 
     @property
     def token_count(self) -> int:
@@ -117,6 +144,28 @@ def from_trajectory(
         reward=float(reward if reward is not None else record.reward),
         sampling_logprobs=list(record.sampling_logprobs),
         routed_experts=[list(row) for row in record.routed_experts],
+        teacher_logprobs=(
+            list(record.teacher_logprobs)
+            if getattr(record, "teacher_logprobs", None) is not None
+            else None
+        ),
+        opd_weight=float(getattr(record, "opd_weight", 1.0)),
+        token_opd_weights=(
+            [float(w) for w in record.token_opd_weights]
+            if getattr(record, "token_opd_weights", None) is not None
+            else None
+        ),
+        teacher_topk_ids=(
+            [[int(x) for x in row] for row in record.teacher_topk_ids]
+            if getattr(record, "teacher_topk_ids", None) is not None
+            else None
+        ),
+        teacher_topk_logprobs=(
+            [[float(x) for x in row] for row in record.teacher_topk_logprobs]
+            if getattr(record, "teacher_topk_logprobs", None) is not None
+            else None
+        ),
+        is_off_policy=bool(getattr(record, "is_off_policy", False)),
     )
     sample.validate()
     return sample
@@ -259,9 +308,34 @@ def collate(samples: Sequence[RLSample]) -> RLBatch:
     routed_experts: list[list[list[int]]] = []
     modality_mask: list[list[int]] = []
     media_attachments: list[list[AgentMediaAttachment]] = []
+    teacher_logprobs: list[list[float]] = []
+    opd_weights: list[float] = []
+    token_opd_weights: list[list[float]] = []
+    teacher_topk_ids: list[list[list[int]]] = []
+    teacher_topk_logprobs: list[list[list[float]]] = []
+    is_off_policy: list[bool] = []
     has_sampling = any(sample.sampling_logprobs for sample in samples)
     has_routed = any(sample.routed_experts for sample in samples)
     has_media = any(sample.media_attachments for sample in samples)
+    has_teacher = any(sample.teacher_logprobs is not None for sample in samples)
+    has_topk = any(sample.teacher_topk_ids is not None for sample in samples)
+    has_token_opd_w = any(sample.token_opd_weights is not None for sample in samples)
+    has_off_policy = any(sample.is_off_policy for sample in samples)
+    has_opd_weights = (
+        has_teacher
+        or has_topk
+        or any(sample.opd_weight != 1.0 for sample in samples)
+    )
+    topk_k = 0
+    if has_topk:
+        for s in samples:
+            if s.teacher_topk_ids:
+                for row in s.teacher_topk_ids:
+                    if row:
+                        topk_k = max(topk_k, len(row))
+                        break
+                if topk_k > 0:
+                    break
     cu_seqlens = [0]
 
     for sample in samples:
@@ -303,6 +377,50 @@ def collate(samples: Sequence[RLSample]) -> RLBatch:
                         mod_row[pos] = 1
             modality_mask.append(mod_row)
             media_attachments.append(list(sample.media_attachments))
+        if has_teacher:
+            if sample.teacher_logprobs is not None:
+                teacher_logprobs.append(
+                    [0.0] * sample.prompt_len + list(sample.teacher_logprobs) + [0.0] * pad
+                )
+            else:
+                teacher_logprobs.append([0.0] * max_len)
+        if has_opd_weights:
+            has_any_teacher_on_sample = (
+                (sample.teacher_logprobs is not None) or (sample.teacher_topk_ids is not None)
+            )
+            eff_w = (
+                0.0
+                if ((has_teacher or has_topk) and not has_any_teacher_on_sample)
+                else float(sample.opd_weight)
+            )
+            opd_weights.append(eff_w)
+        if has_token_opd_w:
+            if sample.token_opd_weights is not None:
+                resp_w = [float(w) for w in sample.token_opd_weights]
+            else:
+                resp_w = [1.0] * sample.response_len
+            token_opd_weights.append(
+                [0.0] * sample.prompt_len + resp_w + [0.0] * pad
+            )
+        if has_topk and topk_k > 0:
+            zero_ids = [0] * topk_k
+            zero_lps = [0.0] * topk_k
+            if sample.teacher_topk_ids is not None and sample.teacher_topk_logprobs is not None:
+                teacher_topk_ids.append(
+                    [list(zero_ids) for _ in range(sample.prompt_len)]
+                    + [list(r) for r in sample.teacher_topk_ids]
+                    + [list(zero_ids) for _ in range(pad)]
+                )
+                teacher_topk_logprobs.append(
+                    [list(zero_lps) for _ in range(sample.prompt_len)]
+                    + [list(r) for r in sample.teacher_topk_logprobs]
+                    + [list(zero_lps) for _ in range(pad)]
+                )
+            else:
+                teacher_topk_ids.append([list(zero_ids) for _ in range(max_len)])
+                teacher_topk_logprobs.append([list(zero_lps) for _ in range(max_len)])
+        if has_off_policy:
+            is_off_policy.append(bool(sample.is_off_policy))
         cu_seqlens.append(cu_seqlens[-1] + sample.length)
 
     return RLBatch(
@@ -319,6 +437,12 @@ def collate(samples: Sequence[RLSample]) -> RLBatch:
         routed_experts=routed_experts,
         modality_mask=modality_mask,
         media_attachments=media_attachments,
+        teacher_logprobs=teacher_logprobs,
+        opd_weights=opd_weights,
+        token_opd_weights=token_opd_weights if has_token_opd_w else None,
+        teacher_topk_ids=teacher_topk_ids if (has_topk and topk_k > 0) else None,
+        teacher_topk_logprobs=teacher_topk_logprobs if (has_topk and topk_k > 0) else None,
+        is_off_policy=is_off_policy if has_off_policy else None,
     )
 
 
@@ -564,3 +688,4 @@ def pack_with_order(
     batches = [collate([sample for _, sample in group]) for group in groups]
     orders = [[index for index, _ in group] for group in groups]
     return batches, orders
+

@@ -103,3 +103,59 @@ def expert_delta(
         if rank_delta.changes:  # only ranks with actual byte changes
             deltas[rank] = rank_delta
     return deltas
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class ExpertTransferSlice:
+    """Minimal directed expert slice moved from one trainer EP rank to one rollout EP rank."""
+
+    src_rank: int
+    dst_rank: int
+    global_start: int
+    src_local_start: int
+    dst_local_start: int
+    count: int
+
+
+def plan_ep_alltoallv_transfer(
+    num_experts: int,
+    src_ep_size: int,
+    dst_ep_size: int,
+) -> list[ExpertTransferSlice]:
+    """Plan zero-redundancy directed ``AlltoAllV`` expert transfers across EP topologies.
+
+    Computes the exact intersection between trainer EP shards (``src_ep_size``)
+    and rollout EP shards (``dst_ep_size``) so every expert is sent once directly
+    from its owning source rank to its target rank—never invoking full-model
+    ``AllGather``.
+    """
+    if num_experts <= 0 or src_ep_size <= 0 or dst_ep_size <= 0:
+        raise ValueError("num_experts, src_ep_size, and dst_ep_size must be positive")
+    if num_experts % src_ep_size != 0:
+        raise ValueError(f"src_ep_size ({src_ep_size}) must divide num_experts ({num_experts})")
+    if num_experts % dst_ep_size != 0:
+        raise ValueError(f"dst_ep_size ({dst_ep_size}) must divide num_experts ({num_experts})")
+
+    src_per = num_experts // src_ep_size
+    dst_per = num_experts // dst_ep_size
+    transfers: list[ExpertTransferSlice] = []
+    for s_rank in range(src_ep_size):
+        s_begin = s_rank * src_per
+        s_end = s_begin + src_per
+        for d_rank in range(dst_ep_size):
+            d_begin = d_rank * dst_per
+            d_end = d_begin + dst_per
+            lo = max(s_begin, d_begin)
+            hi = min(s_end, d_end)
+            if hi > lo:
+                transfers.append(
+                    ExpertTransferSlice(
+                        src_rank=s_rank,
+                        dst_rank=d_rank,
+                        global_start=lo,
+                        src_local_start=lo - s_begin,
+                        dst_local_start=lo - d_begin,
+                        count=hi - lo,
+                    )
+                )
+    return transfers

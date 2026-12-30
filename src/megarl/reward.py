@@ -52,7 +52,7 @@ class MathRuleReward:
 class CodeRuleReward:
     """Code reward executed through an external :class:`SandboxExecutor`.
 
-    megaRL does not embed a local code sandbox (matching verl and slime): pass
+    megaRL does not embed a local code sandbox: pass
     an ``E2BSandboxBackend`` (E2B / ``kvcache-ai/AgentENV``) or any custom
     executor implementing ``run(...) -> SandboxResult``.
     """
@@ -386,11 +386,22 @@ def score_group(
 
 
 def has_signal(records: Sequence[TrajectoryRecord], eps: float = 1e-6) -> bool:
-    """False if every sample in a GRPO group has the same reward."""
+    """False if every sample in a GRPO group has the same reward and no OPD signal."""
     rewards = [r.reward for r in records]
     if not rewards or any(reward is None for reward in rewards):
         return False
-    return max(rewards) - min(rewards) > eps
+    if max(rewards) - min(rewards) > eps:
+        return True
+    # Pure OPD mode: token-level precomputed teacher logprobs or Top-K targets provide
+    # dense signal even when all outcome rewards are 0.0.
+    return any(
+        (
+            bool(getattr(r, "teacher_logprobs", None))
+            or bool(getattr(r, "teacher_topk_ids", None))
+        )
+        and float(getattr(r, "opd_weight", 1.0)) > 0.0
+        for r in records
+    )
 
 
 def zero_variance_fraction(groups: Sequence[Sequence[TrajectoryRecord]]) -> float:
