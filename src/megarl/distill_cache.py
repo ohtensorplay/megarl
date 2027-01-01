@@ -388,9 +388,10 @@ def score_topk_sharded(
     if callable(getattr(model, "eval", None)):
         model.eval()
 
-    dev_type = "cuda" if str(device).startswith(("cuda", "dcu")) else "cpu"
-    native_bf16 = dev_type == "cuda" and getattr(model, "dtype", None) == tp.bfloat16
-    amp_enabled = dev_type == "cuda" and not native_bf16
+    dev_s = str(device).lower()
+    dev_type = "npu" if dev_s.startswith("npu") else ("cuda" if dev_s.startswith(("cuda", "dcu")) else "cpu")
+    native_bf16 = dev_type in ("cuda", "npu") and getattr(model, "dtype", None) == tp.bfloat16
+    amp_enabled = dev_type in ("cuda", "npu") and not native_bf16
 
     pending_sorted = sorted(
         pending,

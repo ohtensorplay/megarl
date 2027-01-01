@@ -76,6 +76,80 @@ def split_think_and_reply(raw_text: str) -> tuple[str, str]:
     return "", s
 
 
+_CJK_RE = re.compile(r"[\u4e00-\u9fff]")
+_WORD_OR_CJK_RE = re.compile(r"[\w\u4e00-\u9fff]")
+_MARKDOWN_EMPH_RE = re.compile(r"[*_`]+")
+
+
+def detect_think_near_loop(
+    think_text: str,
+    *,
+    min_span: int = 8,
+    max_repeat: int = 5,
+) -> tuple[bool, int, str]:
+    """Detect degenerate near-loop repetition inside ``<think>`` even when closed.
+
+    Combines normalized clause/line counting with non-overlapping sliding-window
+    phrase counting (using ``min_span`` for CJK spans and ``max(min_span * 2, 16)``
+    multi-word spans for pure Latin/ASCII prose to avoid false positives on long
+    analytical reasoning).
+
+    Returns ``(is_near_loop, max_repeat_count, sample_phrase)``.
+    """
+    text = str(think_text or "").strip()
+    if not text:
+        return False, 0, ""
+    span = max(2, int(min_span))
+    limit = max(1, int(max_repeat))
+    ascii_span = max(span * 2, 16)
+    best_count = 0
+    best_sample = ""
+
+    # 1. Clause/line-level exact repetition
+    clause_counts: dict[str, int] = {}
+    for raw_part in re.split(r"[\n。！？!?；;]+", text):
+        part = re.sub(r"^[-*•\d.)、\s]+", "", raw_part).strip()
+        part = re.sub(r"\s+", " ", part)
+        if len(part) < span:
+            continue
+        has_cjk = bool(_CJK_RE.search(part))
+        if not has_cjk and (len(part) < ascii_span or " " not in part):
+            continue
+        cnt = clause_counts.get(part, 0) + 1
+        clause_counts[part] = cnt
+        if cnt > best_count:
+            best_count = cnt
+            best_sample = part[:60]
+
+    # 2. Non-overlapping phrase repetition (catches inline/unpunctuated loops)
+    norm = re.sub(r"\s+", " ", text).strip()
+    for cur_span, require_cjk in ((span, True), (ascii_span, False)):
+        if len(norm) < cur_span * (limit + 1):
+            continue
+        min_word_chars = max(3, cur_span // 2)
+        counts: dict[str, int] = {}
+        last_end: dict[str, int] = {}
+        for i in range(len(norm) - cur_span + 1):
+            sub = norm[i : i + cur_span]
+            if i < last_end.get(sub, 0):
+                continue
+            has_cjk = bool(_CJK_RE.search(sub))
+            if require_cjk and not has_cjk:
+                continue
+            if not require_cjk and (has_cjk or " " not in sub):
+                continue
+            if len(_WORD_OR_CJK_RE.findall(sub)) < min_word_chars:
+                continue
+            cnt = counts.get(sub, 0) + 1
+            counts[sub] = cnt
+            last_end[sub] = i + cur_span
+            if cnt > best_count:
+                best_count = cnt
+                best_sample = sub
+
+    return (best_count > limit), best_count, best_sample
+
+
 def _str_tuple(val: Any) -> tuple[str, ...]:
     if val is None:
         return ()
@@ -269,6 +343,7 @@ class CanarySpec:
     require_tool_call: bool | None = None
     required_tool_name: str | None = None
     require_closed_think: bool = True
+    max_think_repeat_count: int | None = None
     case_insensitive: bool = True
     tags: tuple[str, ...] = ()
     turn_checks: tuple[dict[str, Any], ...] = ()
@@ -329,6 +404,11 @@ class CanarySpec:
                 else None
             ),
             require_closed_think=bool(data.get("require_closed_think", True)),
+            max_think_repeat_count=(
+                int(data["max_think_repeat_count"])
+                if data.get("max_think_repeat_count") is not None
+                else None
+            ),
             case_insensitive=bool(data.get("case_insensitive", True)),
             tags=_str_tuple(data.get("tags")),
             turn_checks=turn_checks,
@@ -359,6 +439,7 @@ class CanarySpec:
             "require_tool_call": self.require_tool_call,
             "required_tool_name": self.required_tool_name,
             "require_closed_think": self.require_closed_think,
+            "max_think_repeat_count": self.max_think_repeat_count,
             "case_insensitive": self.case_insensitive,
             "tags": list(self.tags),
             "turn_checks": [dict(tc) for tc in self.turn_checks],
@@ -610,6 +691,16 @@ def evaluate_canary_record(
     if eff.require_closed_think and unclosed:
         failures.append("trunc_in_think")
 
+    think_near_loop = False
+    think_repeat_count = 0
+    think_repeat_sample = ""
+    if eff.max_think_repeat_count is not None:
+        think_near_loop, think_repeat_count, think_repeat_sample = detect_think_near_loop(
+            think, max_repeat=int(eff.max_think_repeat_count)
+        )
+        if think_near_loop:
+            failures.append(f"think_near_loop:{think_repeat_count}x:{think_repeat_sample[:32]}")
+
     # Global forbidden checks (reply)
     if global_forbidden_substrings or global_forbidden_regexes:
         hit = _matches_any(
@@ -641,15 +732,16 @@ def evaluate_canary_record(
         if thit is not None:
             failures.append(f"forbidden_think:{thit}")
 
-    # Required substrings / regexes (ALL must match)
+    # Required substrings / regexes (ALL must match; regexes also match markdown-stripped reply)
     flags = re.IGNORECASE if eff.case_insensitive else 0
+    plain_reply = _MARKDOWN_EMPH_RE.sub("", reply)
     hay = reply.lower() if eff.case_insensitive else reply
     for req in eff.required_substrings:
         needle = req.lower() if eff.case_insensitive else req
         if needle not in hay:
             failures.append(f"missing_required_substring:{req}")
     for pat in eff.required_regexes:
-        if not re.search(pat, reply, flags):
+        if not (re.search(pat, reply, flags) or re.search(pat, plain_reply, flags)):
             failures.append(f"missing_required_regex:{pat}")
 
     # Required ANY substrings / regexes (AT LEAST ONE must match)
@@ -659,7 +751,10 @@ def evaluate_canary_record(
         ):
             failures.append("missing_required_any_substring")
     if eff.required_any_regexes:
-        if not any(re.search(p, reply, flags) for p in eff.required_any_regexes):
+        if not any(
+            re.search(p, reply, flags) or re.search(p, plain_reply, flags)
+            for p in eff.required_any_regexes
+        ):
             failures.append("missing_required_any_regex")
 
     # Length constraints
@@ -688,6 +783,9 @@ def evaluate_canary_record(
         "think_chars": len(think),
         "reply_chars": len(reply),
         "unclosed_think": unclosed,
+        "think_near_loop": think_near_loop,
+        "think_repeat_count": think_repeat_count,
+        "think_repeat_sample": think_repeat_sample,
         "has_tool_call": has_tool_call,
         "tags": list(eff.tags),
     }
@@ -704,6 +802,7 @@ def evaluate_probe_suite(
     by_id = {p.probe_id: p for p in probes}
     per_probe: list[dict[str, Any]] = []
     trunc_in_think_count = 0
+    think_near_loop_count = 0
     global_forbidden_hits = 0
     tag_fail_counts: dict[str, int] = {}
     think_lens: list[int] = []
@@ -731,6 +830,8 @@ def evaluate_probe_suite(
         think_lens.append(int(ev["think_chars"]))
         if ev["unclosed_think"]:
             trunc_in_think_count += 1
+        if ev.get("think_near_loop"):
+            think_near_loop_count += 1
         if ev["global_forbidden_hit"]:
             global_forbidden_hits += 1
         if not ev["passed"]:
@@ -750,6 +851,8 @@ def evaluate_probe_suite(
         "score": round(float(pass_count), 3),
         "trunc_in_think_count": trunc_in_think_count,
         "trunc_in_think_rate": round(trunc_in_think_count / denom, 4),
+        "think_near_loop_count": think_near_loop_count,
+        "think_near_loop_rate": round(think_near_loop_count / denom, 4),
         "global_forbidden_hits": global_forbidden_hits,
         "avg_think_chars": round(sum(think_lens) / denom, 1) if think_lens else 0.0,
         "min_think_chars": min(think_lens) if think_lens else 0,
@@ -779,6 +882,7 @@ class LiveObservabilityEngine:
     events_path: Path = field(init=False)
     chunk1_md_path: Path = field(init=False)
     canary_md_path: Path = field(init=False)
+    hardcase_md_path: Path = field(init=False)
     best_canary_score: float = field(default=-1.0, init=False)
     best_canary_step: int = field(default=0, init=False)
     best_saved: bool = field(default=False, init=False)
@@ -789,10 +893,11 @@ class LiveObservabilityEngine:
         self.events_path = self.obs_dir / "live_events.jsonl"
         self.chunk1_md_path = self.obs_dir / "chunk1_teacher_samples.md"
         self.canary_md_path = self.obs_dir / "live_canary_history.md"
+        self.hardcase_md_path = self.obs_dir / "hardcase_samples.md"
         self.telemetry = Telemetry(path=None, registry=self.registry, prefix="megarl_distill")
 
     def emit(self, event_type: str, payload: Mapping[str, Any]) -> dict[str, Any]:
-        """Append an fsynced event to ``live_events.jsonl`` and mirror into telemetry."""
+        """Append an fsynced event to ``live_events.jsonl`` and forward into telemetry."""
         rec = {
             "ts": round(time.time(), 3),
             "run_id": self.run_id,
@@ -824,6 +929,11 @@ class LiveObservabilityEngine:
                 reg.counter("distill_canaries")
                 if payload.get("pass_rate") is not None:
                     reg.gauge("distill_canary_pass_rate", float(payload["pass_rate"]))
+                if payload.get("think_near_loop_count") is not None:
+                    reg.gauge(
+                        "distill_canary_think_near_loops",
+                        float(payload["think_near_loop_count"]),
+                    )
             elif event_type == "circuit_breaker":
                 reg.counter(
                     "distill_circuit_breakers",
@@ -877,6 +987,78 @@ class LiveObservabilityEngine:
         self.chunk1_md_path.write_text("\n".join(lines), encoding="utf-8")
         return self.chunk1_md_path
 
+    def write_hardcase_samples_md(
+        self,
+        summary: Mapping[str, Any],
+        samples: Sequence[Mapping[str, Any]],
+        *,
+        max_samples: int = 6,
+    ) -> Path:
+        lines = [
+            f"# Hard-Case Best-of-N Winning Samples (`run_id={self.run_id}`)",
+            "",
+            f"- **prompts**: `{summary.get('total_prompts', 0)}` | "
+            f"**best_of_n**: `{summary.get('best_of_n', 1)}` | "
+            f"**accepted_prompts**: `{summary.get('accepted_prompts', 0)}` "
+            f"(`{float(summary.get('acceptance_rate', 0.0)):.1%}`)",
+            f"- **candidates_kept**: `{summary.get('candidates_kept', 0)}/{summary.get('total_candidates', 0)}` | "
+            f"**no_sop_winners**: `{summary.get('no_sop_winners', 0)}/{summary.get('accepted_prompts', 0)}`",
+            "",
+            "## Per-Category Acceptance",
+            "",
+        ]
+        by_cat = summary.get("by_category") or {}
+        for cat, cinfo in sorted(by_cat.items()):
+            lines.append(
+                f"- `{cat}`: `{cinfo.get('accepted', 0)}/{cinfo.get('prompts', 0)}` "
+                f"(`{float(cinfo.get('acceptance_rate', 0.0)):.1%}`, "
+                f"no_sop=`{cinfo.get('no_sop_winners', 0)}`)"
+            )
+        lines.append("")
+
+        # Round-robin across categories so every category is represented in the preview
+        grouped: dict[str, list[Mapping[str, Any]]] = {}
+        for s in samples:
+            grouped.setdefault(str(s.get("category") or "hardcase"), []).append(s)
+        selected: list[Mapping[str, Any]] = []
+        cat_keys = sorted(grouped.keys())
+        idx_per_cat = {k: 0 for k in cat_keys}
+        while len(selected) < max_samples and cat_keys:
+            progressed = False
+            for k in cat_keys:
+                i = idx_per_cat[k]
+                if i < len(grouped[k]):
+                    selected.append(grouped[k][i])
+                    idx_per_cat[k] = i + 1
+                    progressed = True
+                    if len(selected) >= max_samples:
+                        break
+            if not progressed:
+                break
+
+        for idx, s in enumerate(selected, start=1):
+            lines.extend(
+                [
+                    f"## Winner {idx}: `{s.get('prompt_id', idx)}` "
+                    f"(`category={s.get('category')}`, `score={s.get('selection_score')}`, "
+                    f"`has_sop={s.get('has_sop_think')}`, `reply_chars={s.get('reply_chars')}`)",
+                    f"**User**: {s.get('user_preview', '')}",
+                    "",
+                    "**`<think>`**:",
+                    "```text",
+                    str(s.get("think") or "(empty)"),
+                    "```",
+                    "",
+                    "**Visible Reply**:",
+                    "```text",
+                    str(s.get("reply") or "(empty)"),
+                    "```",
+                    "",
+                ]
+            )
+        self.hardcase_md_path.write_text("\n".join(lines), encoding="utf-8")
+        return self.hardcase_md_path
+
     def append_canary_md(
         self,
         *,
@@ -884,6 +1066,7 @@ class LiveObservabilityEngine:
         epoch: int,
         scorecard: Mapping[str, Any],
         records: Sequence[Mapping[str, Any]],
+        think_snippet_chars: int = 450,
     ) -> Path:
         ev_by_id = {
             str(e.get("probe_id") or ""): e for e in (scorecard.get("per_probe") or ())
@@ -892,18 +1075,29 @@ class LiveObservabilityEngine:
             f"## Step {step} (Epoch {epoch}) — "
             f"`pass={scorecard.get('pass_count')}/{scorecard.get('total')}` "
             f"(`pass_rate={float(scorecard.get('pass_rate', 0.0)):.1%}`, "
-            f"`trunc_in_think={scorecard.get('trunc_in_think_count')}`)",
+            f"`trunc_in_think={scorecard.get('trunc_in_think_count')}`, "
+            f"`think_near_loop={scorecard.get('think_near_loop_count', 0)}`)",
             "",
         ]
         for r in records:
             pid = str(r.get("probe_id") or "unknown")
             ev = ev_by_id.get(pid, {})
-            t_c = r.get("think_chars", len(str(r.get("think") or "")))
+            think_raw = str(r.get("think") or "")
+            t_c = r.get("think_chars", len(think_raw))
             r_c = r.get("reply_chars", len(str(r.get("reply") or "")))
             status = "PASS" if ev.get("passed", True) else f"FAIL({ev.get('failures')})"
+            if think_raw and len(think_raw) > think_snippet_chars:
+                think_preview = think_raw[:think_snippet_chars] + "..."
+            else:
+                think_preview = think_raw or "(empty)"
             lines.extend(
                 [
                     f"### `{pid}` [{status}] (think={t_c}c, reply={r_c}c)",
+                    "**`<think>`**:",
+                    "```text",
+                    think_preview,
+                    "```",
+                    "**Reply**:",
                     "```text",
                     str(r.get("reply") or "(empty)"),
                     "```",
@@ -974,7 +1168,7 @@ class LiveObservabilityEngine:
         step: int,
         epoch: int,
         loss: float,
-        base_kl: float,
+        base_kl: float | None,
         topk_jsd: float,
         grad_norm: float,
         lr_a: float,
@@ -986,6 +1180,8 @@ class LiveObservabilityEngine:
         save_best_cb: Callable[..., Any] | None = None,
     ) -> None:
         """Emit step telemetry and enforce NaN/Inf/KL explosion abort (exit 42)."""
+        kl_measured = base_kl is not None
+        kl_finite = (not kl_measured) or math.isfinite(float(base_kl))
         self.emit(
             "train_step",
             {
@@ -993,7 +1189,9 @@ class LiveObservabilityEngine:
                 "step": int(step),
                 "epoch": int(epoch),
                 "loss": round(loss, 6) if math.isfinite(loss) else None,
-                "base_kl": round(base_kl, 6) if math.isfinite(base_kl) else None,
+                "base_kl": (
+                    round(float(base_kl), 6) if (kl_measured and kl_finite) else None
+                ),
                 "topk_jsd": round(topk_jsd, 6) if math.isfinite(topk_jsd) else None,
                 "grad_norm": round(grad_norm, 5) if math.isfinite(grad_norm) else None,
                 "lr_A": lr_a,
@@ -1006,8 +1204,8 @@ class LiveObservabilityEngine:
             return
         tripped = (
             (not math.isfinite(loss))
-            or (not math.isfinite(base_kl))
-            or (base_kl > float(max_base_kl_abort))
+            or (not kl_finite)
+            or (kl_measured and float(base_kl) > float(max_base_kl_abort))
         )
         if tripped:
             if not self.best_saved and callable(save_best_cb):
@@ -1019,7 +1217,11 @@ class LiveObservabilityEngine:
                 "stage": stage,
                 "step": int(step),
                 "loss": loss if math.isfinite(loss) else str(loss),
-                "base_kl": base_kl if math.isfinite(base_kl) else str(base_kl),
+                "base_kl": (
+                    float(base_kl)
+                    if (kl_measured and kl_finite)
+                    else (str(base_kl) if kl_measured else None)
+                ),
                 "max_base_kl_abort": float(max_base_kl_abort),
                 "best_saved": self.best_saved,
                 "best_step": self.best_canary_step,
@@ -1062,8 +1264,11 @@ class LiveObservabilityEngine:
         )
         self.append_canary_md(step=step, epoch=epoch, scorecard=scorecard, records=records)
 
+        trunc_cnt = int(scorecard["trunc_in_think_count"])
+        loop_cnt = int(scorecard.get("think_near_loop_count", 0))
         if (
-            int(scorecard["trunc_in_think_count"]) == 0
+            trunc_cnt == 0
+            and loop_cnt == 0
             and float(scorecard["score"]) > self.best_canary_score
         ):
             self.best_canary_score = float(scorecard["score"])
@@ -1072,16 +1277,18 @@ class LiveObservabilityEngine:
                 save_best_cb(step=step, metrics=scorecard)
                 self.best_saved = True
 
-        if auto_intervene and int(scorecard["trunc_in_think_count"]) > 0:
+        if auto_intervene and (trunc_cnt > 0 or loop_cnt > 0):
             if not self.best_saved and callable(save_best_cb):
                 save_best_cb(step=step, metrics={"reason": "pre_abort_best_fallback", "step": step})
                 self.best_saved = True
+            reason = "canary_trunc_in_think" if trunc_cnt > 0 else "canary_think_near_loop"
             details = {
                 "exit_code": EXIT_KL_OR_LOOP,
-                "reason": "canary_trunc_in_think",
+                "reason": reason,
                 "stage": stage,
                 "step": int(step),
-                "trunc_in_think_count": int(scorecard["trunc_in_think_count"]),
+                "trunc_in_think_count": trunc_cnt,
+                "think_near_loop_count": loop_cnt,
                 "best_saved": self.best_saved,
                 "best_step": self.best_canary_step,
             }
@@ -1089,14 +1296,16 @@ class LiveObservabilityEngine:
             raise CircuitBreakerError(
                 EXIT_KL_OR_LOOP,
                 "GATE-2A",
-                f"Canary detected trunc_in_think={scorecard['trunc_in_think_count']} at step={step} "
-                f"(best_step={self.best_canary_step})",
+                f"Canary detected trunc_in_think={trunc_cnt}, think_near_loop={loop_cnt} "
+                f"at step={step} (best_step={self.best_canary_step})",
                 details,
             )
 
         if (
             auto_intervene
             and is_epoch1_end
+            and min_topk_jsd_drop is not None
+            and float(min_topk_jsd_drop) > 0.0
             and step1_topk_jsd is not None
             and recent_topk_jsd is not None
             and step1_topk_jsd > 1e-6
@@ -1273,6 +1482,7 @@ __all__ = [
     "ProbeSuiteSpec",
     "QualityFilterSpec",
     "TextRuleSpec",
+    "detect_think_near_loop",
     "evaluate_canary_record",
     "evaluate_probe_suite",
     "filter_rollouts",

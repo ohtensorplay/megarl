@@ -166,7 +166,13 @@ class _ChunkedTopKSkewJSDFn(tp.autograd.Function):
         temp_loss_mult = (float(temperature) ** 2) if scale_by_temp_sq else 1.0
         inv_denom = temp_loss_mult / max(float(denom_val), 1.0)
         step = max(1, int(seq_chunk_size))
-        dev_cm = tp.cuda.device(h_dev) if str(h_dev).startswith("cuda") else nullcontext()
+        h_dev_s = str(h_dev)
+        if h_dev_s.startswith("npu") and hasattr(tp, "npu") and hasattr(tp.npu, "device"):
+            dev_cm = tp.npu.device(h_dev)
+        elif h_dev_s.startswith(("cuda", "dcu")):
+            dev_cm = tp.cuda.device(h_dev)
+        else:
+            dev_cm = nullcontext()
 
         grad_h_act = tp.zeros_like(act_h) if need_h_grad else None
         grad_w_acc = tp.zeros_like(w, dtype=tp.float32) if need_w_grad else None

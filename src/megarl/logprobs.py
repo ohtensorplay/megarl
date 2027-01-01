@@ -99,7 +99,13 @@ def token_topk_logprobs_with_head(
     )
     eff_scale = float(logit_scale) / float(temperature)
     step = max(1, int(seq_chunk_size))
-    dev_cm = tp.cuda.device(h_dev) if str(h_dev).startswith("cuda") else nullcontext()
+    h_dev_s = str(h_dev)
+    if h_dev_s.startswith("npu") and hasattr(tp, "npu") and hasattr(tp.npu, "device"):
+        dev_cm = tp.npu.device(h_dev)
+    elif h_dev_s.startswith(("cuda", "dcu")):
+        dev_cm = tp.cuda.device(h_dev)
+    else:
+        dev_cm = nullcontext()
 
     with tp.no_grad(), dev_cm:
         active_idx = _active_flat_indices(work_mask_grid, n_tok, h_dev)

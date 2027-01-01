@@ -43,6 +43,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--scratch-dir", default=None)
     ap.add_argument("--teacher-prompts-path", default=None)
     ap.add_argument("--base-anchor-prompts-path", default=None)
+    ap.add_argument("--hardcase-prompts-path", default=None)
     ap.add_argument("--opd-prompts-path", default=None)
     ap.add_argument("--identity-sft-path", default=None)
     ap.add_argument("--adapter-dir", default=None)
@@ -75,6 +76,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         scratch_dir=args.scratch_dir,
         teacher_prompts_path=args.teacher_prompts_path,
         base_anchor_prompts_path=args.base_anchor_prompts_path,
+        hardcase_prompts_path=args.hardcase_prompts_path,
         opd_prompts_path=args.opd_prompts_path,
         identity_sft_path=args.identity_sft_path,
         adapter_dir=args.adapter_dir,

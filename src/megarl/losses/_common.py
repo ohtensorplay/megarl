@@ -281,7 +281,13 @@ def token_logprobs_with_head(
     if b is not None and logit_scale != 1.0:
         b = b * float(logit_scale)
     step = max(1, int(chunk_tokens))
-    dev_cm = tp.cuda.device(h_dev) if str(h_dev).startswith("cuda") else nullcontext()
+    h_dev_s = str(h_dev)
+    if h_dev_s.startswith("npu") and hasattr(tp, "npu") and hasattr(tp.npu, "device"):
+        dev_cm = tp.npu.device(h_dev)
+    elif h_dev_s.startswith(("cuda", "dcu")):
+        dev_cm = tp.cuda.device(h_dev)
+    else:
+        dev_cm = nullcontext()
 
     active_idx = _active_flat_indices(mask, n_tok, h_dev)
     if active_idx is not None:
@@ -345,7 +351,13 @@ def token_logprobs_and_entropy_with_head(
     w = head_weight.to(h_dev) if head_weight.device != h_dev else head_weight
     b = head_bias.to(h_dev) if (head_bias is not None and head_bias.device != h_dev) else head_bias
     step = max(1, int(chunk_tokens))
-    dev_cm = tp.cuda.device(h_dev) if str(h_dev).startswith("cuda") else nullcontext()
+    h_dev_s = str(h_dev)
+    if h_dev_s.startswith("npu") and hasattr(tp, "npu") and hasattr(tp.npu, "device"):
+        dev_cm = tp.npu.device(h_dev)
+    elif h_dev_s.startswith(("cuda", "dcu")):
+        dev_cm = tp.cuda.device(h_dev)
+    else:
+        dev_cm = nullcontext()
 
     active_idx = _active_flat_indices(mask, n_tok, h_dev)
     if active_idx is not None:
